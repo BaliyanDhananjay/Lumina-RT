@@ -1,0 +1,31 @@
+# virtual environment
+RT/
+
+# python
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# generated data (EXR sequences are ~15 GB)
+dataset/
+dataset_test/
+*.exr
+
+# blender
+*.blend
+*.blend1
+*.blend@
+
+# training artifacts
+checkpoints/
+runs/
+lightning_logs/
+*.pt
+*.pth
+*.onnx
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

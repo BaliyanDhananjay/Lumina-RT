@@ -1,0 +1,6 @@
+# Use with:  uv pip install -c constraints.txt -r requirements.txt
+#
+# onnxruntime-gpu 1.27+ is built for CUDA 13 (needs cublasLt64_13.dll etc.), but PyTorch here is the cu124
+# (CUDA 12.4) build, so the CUDA provider silently falls back to CPU. 1.26.x is the last CUDA 12 release and
+# loads torch's bundled CUDA 12 / cuDNN 9 DLLs once `import torch` runs first.
+onnxruntime-gpu<1.27

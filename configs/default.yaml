@@ -1,0 +1,33 @@
+project_name: "LuminaRT"
+data:
+  dataset_dir: "./dataset"
+  num_train_sequences: 180
+  num_val_sequences: 20
+  frames_per_sequence: 8
+  render_resolution: [512, 512]
+  crop_size: 256
+  epsilon: 0.001
+
+model:
+  in_channels: 14
+  out_channels: 3
+  base_channels: 32
+  channel_multipliers: [1, 1.5, 2, 2.5, 3]
+
+training:
+  batch_size: 4
+  epochs: 60
+  learning_rate: 0.0003
+  weight_decay: 0.0001
+  tbptt_steps: 4
+  loss_weights:
+    radiance_l1: 1.0
+    edge_gradient: 0.25
+    temporal: 0.50
+
+export:
+  onnx_fp32_path: "./checkpoints/luminart_fp32.onnx"
+  onnx_fp16_path: "./checkpoints/luminart_fp16.onnx"
+  target_resolutions:
+    - [1280, 720]
+    - [1920, 1080]
