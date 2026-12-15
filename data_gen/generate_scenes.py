@@ -24,6 +24,9 @@ ROOM_D = 8.0   # y extent
 ROOM_H = 3.5   # z extent
 WALL_T = 0.2
 
+NORMAL_CONVENTION = ("Normal pass is world-space; camera_world_to_view[t] @ n gives Blender camera space "
+                     "(+X right, +Y up, +Z towards the viewer)")
+
 
 # --------------------------------------------------------------------------- #
 # helpers
@@ -301,6 +304,22 @@ def build_props(rng, cam_ends):
     return movers
 
 
+def camera_world_to_view(cam, seq_len):
+    """Per rendered frame, the 3x3 rotation taking world-space vectors (the Normal pass) to Blender camera space.
+
+    Camera space: +X right, +Y up, +Z towards the viewer (the camera looks down -Z). Entry t belongs to file frame t
+    (Blender frame t + 1). src/dataset.py flips Y on top of this to get the image-aligned frame (+Y down).
+    """
+    scene = bpy.context.scene
+    out = []
+    for frame in range(1, seq_len + 1):
+        scene.frame_set(frame)
+        r = cam.matrix_world.to_quaternion().to_matrix()  # camera -> world, exactly orthonormal
+        out.append([list(row) for row in r.transposed()])
+    scene.frame_set(scene.frame_start)
+    return out
+
+
 def build_scene(seed, seq_len=8, resolution=512):
     """Build a full randomized scene; returns a metadata dict. Frames are 1..seq_len."""
     rng = random.Random(seed)
@@ -334,7 +353,8 @@ def build_scene(seed, seq_len=8, resolution=512):
         mover_name = spot.name
 
     return {"seed": seed, "seq_len": seq_len, "resolution": resolution, "window": window,
-            "sky_strength": sky_strength, "mover_kind": kind, "mover": mover_name}
+            "sky_strength": sky_strength, "mover_kind": kind, "mover": mover_name,
+            "camera_world_to_view": camera_world_to_view(cam, seq_len), "normal_convention": NORMAL_CONVENTION}
 
 
 # --------------------------------------------------------------------------- #

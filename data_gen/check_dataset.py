@@ -1,7 +1,8 @@
 """LuminaRT dataset sanity check.
 
 Walks <dataset_dir>/{train,val}/seq_XXXX and verifies:
-  * every sequence has all frame_XXXX_seed{A,B}.exr (+ frame_0000_ref.exr for val) and a meta.json
+  * every sequence has all frame_XXXX_seed{A,B}.exr (+ frame_0000_ref.exr for val) and a meta.json whose
+    camera_world_to_view holds one valid rotation matrix per frame
   * every EXR loads, has all required channels and only finite values
   * Noise2Noise invariants per frame: albedo / normal / depth / vector identical across seedA and seedB,
     noisy differs
@@ -22,6 +23,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from verify_exr import load_exr  # noqa: E402
 
 STATIC = ("albedo", "normal", "depth", "vector")
+
+
+def check_meta(meta, seq_len):
+    """Problem strings for one meta.json: frame count and the per-frame world->camera rotations."""
+    problems = []
+    if meta.get("frames_rendered") != seq_len:
+        problems.append(f"meta frames_rendered != {seq_len}")
+    rot = np.array(meta.get("camera_world_to_view", []), dtype=np.float64)
+    if rot.shape != (seq_len, 3, 3):
+        problems.append(f"meta camera_world_to_view has shape {rot.shape}, expected {(seq_len, 3, 3)}")
+    elif not (np.allclose(rot @ rot.transpose(0, 2, 1), np.eye(3), atol=1e-6) and np.allclose(np.linalg.det(rot), 1, atol=1e-6)):
+        problems.append("meta camera_world_to_view is not a rotation (orthonormal, det +1)")
+    return problems
 
 
 def check_frame(args):
@@ -70,8 +84,8 @@ def main():
             meta = seq / "meta.json"
             if not meta.exists():
                 problems.append(f"{split}/{seq.name}: meta.json missing")
-            elif json.loads(meta.read_text()).get("frames_rendered") != args.seq_len:
-                problems.append(f"{split}/{seq.name}: meta frames_rendered != {args.seq_len}")
+            else:
+                problems.extend(f"{split}/{seq.name}: {p}" for p in check_meta(json.loads(meta.read_text()), args.seq_len))
             for t in range(args.seq_len):
                 a, b = seq / f"frame_{t:04d}_seedA.exr", seq / f"frame_{t:04d}_seedB.exr"
                 if not (a.exists() and b.exists()):
