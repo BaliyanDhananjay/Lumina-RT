@@ -1,12 +1,14 @@
 """LuminaRT dataset sanity check.
 
 Walks <dataset_dir>/{train,val}/seq_XXXX and verifies:
-  * every sequence has all frame_XXXX_seed{A,B}.exr (+ frame_0000_ref.exr for val) and a meta.json whose
+  * every sequence has all frame_XXXX_seed{A,B}.exr (+ frame_0000_ref.exr for val, and the other frames' references
+    listed in meta.json `reference_frames`, see add_val_references.py) and a meta.json whose
     camera_world_to_view holds one valid rotation matrix per frame
   * every EXR loads, has all required channels and only finite values
   * Noise2Noise invariants per frame: albedo / normal / depth / vector identical across seedA and seedB,
     noisy differs
-  * validation references: mean radiance agrees with the 1-SPP frame
+  * validation references: mean radiance agrees with the 1-SPP frame and the depth pass is identical to it
+    (the reference belongs to that frame)
 Prints file count, total size on disk and a PASS/FAIL summary. Exit code 0 = all good.
 
 Usage: RT\\Scripts\\python.exe data_gen\\check_dataset.py [--dataset dataset] [--workers 6]
@@ -63,6 +65,8 @@ def check_frame(args):
             ma, mr = a["noisy"].mean(), r["noisy"].mean()
             if abs(ma - mr) / max(mr, 1e-6) > 0.25:
                 problems.append(f"{ref_path.parent.name}/{ref_path.name}: mean radiance {mr:.3f} vs 1-SPP {ma:.3f}")
+            if np.abs(r["depth"] - a["depth"]).max() > 1e-3:  # Depth is not anti-aliased, so any pose mismatch shows up
+                problems.append(f"{ref_path.parent.name}/{ref_path.name}: depth differs from the 1-SPP frame (misaligned reference)")
         except Exception as exc:
             problems.append(f"{ref_path.parent.name}/{ref_path.name}: load failed: {exc}")
     return problems
@@ -82,18 +86,22 @@ def main():
         for seq in sorted((root / split).glob("seq_*")):
             counts[split] += 1
             meta = seq / "meta.json"
+            ref_frames = {0}  # frame 0 always has a reference; data_gen/add_val_references.py adds the other frames
             if not meta.exists():
                 problems.append(f"{split}/{seq.name}: meta.json missing")
             else:
-                problems.extend(f"{split}/{seq.name}: {p}" for p in check_meta(json.loads(meta.read_text()), args.seq_len))
+                meta_json = json.loads(meta.read_text())
+                problems.extend(f"{split}/{seq.name}: {p}" for p in check_meta(meta_json, args.seq_len))
+                ref_frames |= set(meta_json.get("reference_frames", []))
             for t in range(args.seq_len):
                 a, b = seq / f"frame_{t:04d}_seedA.exr", seq / f"frame_{t:04d}_seedB.exr"
                 if not (a.exists() and b.exists()):
                     problems.append(f"{split}/{seq.name}: frame {t} missing seedA/seedB")
                     continue
-                ref = seq / "frame_0000_ref.exr" if (with_ref and t == 0) else None
+                ref = seq / f"frame_{t:04d}_ref.exr" if with_ref else None
                 if ref is not None and not ref.exists():
-                    problems.append(f"{split}/{seq.name}: reference missing")
+                    if t in ref_frames:
+                        problems.append(f"{split}/{seq.name}: reference for frame {t} missing")
                     ref = None
                 groups.append((a, b, ref))
 

@@ -31,3 +31,35 @@ export:
   target_resolutions:
     - [1280, 720]
     - [1920, 1080]
+
+# Fine-tune profiles: `train.py --finetune-from checkpoints/last.pt --tag NAME` overrides `training:` with the keys of
+# finetune.NAME and writes best_NAME.pt / last_NAME.pt / runs/luminart_NAME/ (never best.pt / last.pt).
+finetune:
+  unbiased:                  # mean-seeking radiance loss: Log-L1 alone converges to the median of 1-SPP noise (too dark)
+    epochs: 15
+    learning_rate: 0.0001
+    rel_l2_eps: 0.01
+    target_clamp: 100.0      # linear-radiance clamp on the N2N target. Measured: it keeps 99.8% of the validation energy
+                             # (a clamp of 10 would keep only 83%, worst frame 66%, and leave the render dark)
+    loss_weights:
+      radiance_rel_l2: 1.0
+      radiance_l1: 0.25
+      edge_gradient: 0.25
+      temporal: 0.50
+
+  v2:                        # lower-variance refinement of best_unbiased.pt: less flat-region mottling, mirrors stay sharp
+    init_from: checkpoints/best_unbiased.pt
+    epochs: 20
+    learning_rate: 0.00005
+    batch_size: 4
+    workers: 4
+    accum_steps: 4           # 4 micro-batches of batch_size 4 per optimizer step = effective batch 16 at the memory of batch 4
+    rel_l2_eps: 0.25         # higher denominator floor: still mean-seeking, but a 100-firefly on a 0.1 pixel costs 38k, not 499k
+    target_clamp: 100.0
+    smooth_sigma: 0.1        # range guide of the smoothness prior (log-irradiance units): steeper steps are left alone
+    loss_weights:
+      radiance_rel_l2: 1.0
+      radiance_l1: 0.05      # residual median pull, down from 0.25
+      edge_gradient: 0.25    # kept: it MATCHES gradients to the noisy target, it is not a smoothness prior (see losses.py)
+      edge_smooth: 0.05      # new: edge-aware, edge-preserving TV of the prediction (normal / depth guided) against mottling
+      temporal: 0.75

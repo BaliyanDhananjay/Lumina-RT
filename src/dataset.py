@@ -11,6 +11,8 @@ One item is a whole 8-frame sequence (all tensors float32, S = crop size for tra
     flow             [T, 2, S, S]  image-frame displacement to the previous frame in pixels, (prev_dx, -prev_dy);
                                    flow[0] is not used (no frame -1)
     ref              [3, S, S]     validation only: 512-SPP linear radiance of frame 0
+    refs             [T, 3, S, S]  validation only: 512-SPP linear radiance of every frame (zeros where none exists)
+    ref_valid        [T] bool      validation only: which frames of `refs` hold a reference (frame 0 always does)
 
 Normals are stored world-space in the EXRs; `meta.json` holds one world->camera rotation per frame
 (data_gen/add_camera_meta.py) which is applied here. Flips / rotations act on the image AND on the vector channels
@@ -35,7 +37,7 @@ from warping import blender_vector_to_flow  # noqa: E402
 
 CAM_TO_IMAGE = np.diag([1.0, -1.0, 1.0])  # Blender camera space (+Y up) -> image frame (+Y down)
 VECTOR_KEYS = ("normal", "flow")          # carry an (x, y) pair in channels 0, 1
-IMAGE_KEYS = ("noisy_a", "noisy_b", "albedo", "guard", "normal", "depth", "flow", "ref")
+IMAGE_KEYS = ("noisy_a", "noisy_b", "albedo", "guard", "normal", "depth", "flow", "ref", "refs")
 
 
 # --------------------------------------------------------------------------- #
@@ -138,7 +140,15 @@ class LuminaDataset(Dataset):
             cols["flow"].append(blender_vector_to_flow(chw(a["vector"])))
         sample = {k: torch.stack(v) for k, v in cols.items()}
         if self.with_ref:
-            sample["ref"] = chw(load_exr(d / "frame_0000_ref.exr")["noisy"])
+            refs, valid = [], []
+            for t in range(self.seq_len):
+                path = d / f"frame_{t:04d}_ref.exr"
+                valid.append(path.exists())
+                refs.append(chw(load_exr(path)["noisy"]) if valid[-1] else torch.zeros_like(sample["albedo"][0]))
+            if not valid[0]:
+                raise FileNotFoundError(f"{d / 'frame_0000_ref.exr'} is missing")
+            sample["refs"], sample["ref_valid"] = torch.stack(refs), torch.tensor(valid)
+            sample["ref"] = sample["refs"][0]
         sample["name"] = d.name
         return sample
 
