@@ -197,3 +197,7 @@ docs/                    images used by this README
 - A lighter U-Net with fewer full-resolution channels, which account for 52% of the multiply-accumulates.
 - Virtual-image motion vectors for mirror reflections.
 - Evaluate on an independently generated scene family and with several training seeds.
+
+## License
+
+MIT License — Copyright (c) 2026 BaliyanDhananjay. See [LICENSE](LICENSE).
