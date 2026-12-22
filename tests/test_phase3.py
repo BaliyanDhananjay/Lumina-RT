@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "data_gen"))
 import train as T  # noqa: E402
 from dataset import LuminaDataset, remodulate, transform  # noqa: E402
-from losses import LuminaLoss, edge_aware_smoothness_loss, relative_l2, symmetric_relative_l2  # noqa: E402
+from losses import LuminaLoss, edge_aware_smoothness_loss, relative_l2, symmetric_n2n_l1, symmetric_relative_l2  # noqa: E402
 from model import LuminaRTNet  # noqa: E402
 from warping import warp  # noqa: E402
 
@@ -364,6 +364,47 @@ class TestRelativeL2(unittest.TestCase):
         out = v2(*args, remod=remod)
         torch.testing.assert_close(out["total"], sum(v2.weights[k] * out[k] for k in v2.weights))
         self.assertGreater(float(out["edge_smooth"]), 0.0)
+
+
+# --------------------------------------------------------------------------- #
+class TestNoise2NoisePairing(unittest.TestCase):
+    """The Noise2Noise premise: each run's prediction is scored against the OTHER seed's frame, whose noise is independent of its input.
+    (Found by tests/mutation_check.py: swapping the pairing in losses.py used to pass every test.)"""
+
+    def test_loss_pairs_each_prediction_with_the_other_seed(self):
+        torch.manual_seed(0)
+        a, b = torch.rand(1, 3, 12, 12), torch.rand(1, 3, 12, 12)             # the seedA and seedB noisy frames
+        normal, depth = torch.zeros(1, 3, 12, 12), torch.full((1, 1, 12, 12), 0.3)
+        self.assertEqual(float(symmetric_n2n_l1(b, a, a, b)), 0.0)             # run A predicting frame B and run B predicting frame A: exact
+        self.assertGreater(float(symmetric_n2n_l1(a, b, a, b)), 0.2)           # reproducing its OWN seed's noise must NOT score well
+        crit = LuminaLoss.from_config(CFG["training"])
+        cross, own = crit(b, a, a, b, normal, depth), crit(a, b, a, b, normal, depth)
+        self.assertEqual((float(cross["radiance_l1"]), float(cross["edge_gradient"])), (0.0, 0.0))     # both terms pair across the seeds
+        self.assertGreater(float(own["radiance_l1"]), 0.2)
+        self.assertGreater(float(own["edge_gradient"]), 0.0)
+
+    def test_unroll_hands_the_loss_the_two_streams_in_order(self):
+        calls = []
+
+        class Echo(torch.nn.Module):                                           # the "network" returns its own noisy input channels
+            def forward(self, x):
+                return x[:, 0:3]
+
+        class Spy:
+            weights = {"radiance_l1": 1.0, "edge_gradient": 0.0, "temporal": 0.0}
+            uses_remod = False
+
+            def __call__(self, pred_a, pred_b, noisy_a, noisy_b, normal, depth, temporal=None, remod=None):
+                calls.append((pred_a, pred_b, noisy_a, noisy_b))
+                zero = pred_a.new_zeros(())
+                return {"total": zero, "radiance_l1": zero, "edge_gradient": zero, "temporal": zero}
+
+        batch = crop_batch(size=32)
+        T.unroll(Echo(), batch, Spy(), tbptt=4, train=False, amp=False)
+        self.assertEqual(len(calls), 8)
+        for t, (pred_a, pred_b, noisy_a, noisy_b) in enumerate(calls):
+            self.assertTrue(torch.equal(noisy_a, batch["noisy_a"][:, t]) and torch.equal(noisy_b, batch["noisy_b"][:, t]), f"frame {t}")
+            self.assertTrue(torch.equal(pred_a, noisy_a) and torch.equal(pred_b, noisy_b), f"stream A / B outputs, frame {t}")   # the echo of each own input
 
 
 # --------------------------------------------------------------------------- #
