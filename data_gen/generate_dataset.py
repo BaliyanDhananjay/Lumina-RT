@@ -7,15 +7,19 @@ one process per sequence:
     <dataset_dir>/val/seq_0000   ... seq_0019   (scene seed = 1000 + index; also frame_0000_ref.exr @ 512 SPP)
 
 Resumable: finished sequences (meta.json + every expected EXR) are skipped and render_sequence.py skips the
-frames that already exist, so re-running after an interruption just continues.
+frames that already exist, so re-running after an interruption just continues. Blender runs with --factory-startup
+(render settings never depend on the user's preferences) and --python-exit-code 1; an attempt that fails, hangs past
+--timeout or leaves an incomplete sequence is retried once.
 
 Usage (from the project root, with the RT venv):
-    RT\\Scripts\\python.exe data_gen\\generate_dataset.py [--limit N] [--reference-spp 512] [--blender PATH]
+    RT\\Scripts\\python.exe data_gen\\generate_dataset.py [--limit N] [--reference-spp 512] [--blender PATH] [--timeout S]
 """
 import argparse
 import glob
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import time
@@ -28,14 +32,26 @@ VAL_SEED_OFFSET = 1000
 
 
 def find_blender(explicit=None):
+    """--blender, else $LUMINART_BLENDER, else `blender` on PATH, else the newest C:\\Program Files\\Blender Foundation install."""
     if explicit:
         return explicit
     if os.environ.get("LUMINART_BLENDER"):
         return os.environ["LUMINART_BLENDER"]
-    found = sorted(glob.glob(r"C:\Program Files\Blender Foundation\Blender *\blender.exe"))
+    if shutil.which("blender"):
+        return shutil.which("blender")
+    version = lambda p: tuple(int(n) for n in re.findall(r"\d+", Path(p).parent.name))  # "Blender 5.10" > "Blender 5.3"
+    found = sorted(glob.glob(r"C:\Program Files\Blender Foundation\Blender *\blender.exe"), key=version)
     if not found:
-        sys.exit("Blender not found; pass --blender or set LUMINART_BLENDER")
+        sys.exit("Blender not found; pass --blender, set LUMINART_BLENDER or put blender on PATH")
     return found[-1]
+
+
+def blender_command(blender, script, *script_args):
+    """Headless Blender running `script`. --factory-startup: the user's startup file, preferences and add-ons cannot change
+    render settings (bounces per ray type, clamping, filter, colour management); --python-exit-code 1: an exception in
+    the script fails the process instead of exiting 0."""
+    return [blender, "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(script), "--",
+            *map(str, script_args)]
 
 
 def expected_files(seq_len, with_ref):
@@ -62,17 +78,24 @@ def main():
     ap.add_argument("--reference-spp", type=int, default=512, help="SPP of the per-validation-scene reference frame")
     ap.add_argument("--limit", type=int, default=None, help="only the first N sequences of each split (smoke test)")
     ap.add_argument("--out", default=None, help="override dataset_dir")
+    ap.add_argument("--timeout", type=float, default=1800.0, help="seconds per Blender attempt before it counts as failed")
     args = ap.parse_args()
 
-    cfg = yaml.safe_load(open(args.config))["data"]
+    with open(args.config) as f:
+        cfg = yaml.safe_load(f)["data"]
     out_root = Path(args.out or ROOT / cfg["dataset_dir"]).resolve()
-    seq_len, res = cfg["frames_per_sequence"], cfg["render_resolution"][0]
+    seq_len, (res_w, res_h) = cfg["frames_per_sequence"], cfg["render_resolution"]
+    if res_w != res_h:
+        sys.exit(f"render_resolution must be square (render_sequence.py renders resolution x resolution), got {res_w} x {res_h}")
+    if cfg["num_train_sequences"] > VAL_SEED_OFFSET:
+        sys.exit(f"more than {VAL_SEED_OFFSET} training sequences would reuse the validation scene seeds")
+    res = res_w
     blender = find_blender(args.blender)
     script = Path(__file__).resolve().parent / "render_sequence.py"
 
     jobs = []  # (split, index, scene_seed, with_ref)
     for split, count, offset, with_ref in (("train", cfg["num_train_sequences"], 0, False),
-                                           ("val", cfg["num_val_sequences"], VAL_SEED_OFFSET, True)):
+                                           ("val", cfg["num_val_sequences"], VAL_SEED_OFFSET, args.reference_spp > 0)):
         for i in range(count if args.limit is None else min(count, args.limit)):
             jobs.append((split, i, offset + i, with_ref))
 
@@ -87,14 +110,17 @@ def main():
         if is_complete(seq_dir, seq_len, with_ref):
             skipped += 1
             continue
-        cmd = [blender, "--background", "--python", str(script), "--", "--seed", str(seed), "--out", str(seq_dir),
-               "--seq-len", str(seq_len), "--resolution", str(res)]
-        if with_ref:
-            cmd += ["--reference-spp", str(args.reference_spp)]
+        cmd = blender_command(blender, script, "--seed", seed, "--out", seq_dir, "--seq-len", seq_len, "--resolution", res,
+                              *(("--reference-spp", args.reference_spp) if with_ref else ()))
         ok = False
         for attempt in (1, 2):
             log.write(f"\n===== {tag} seed={seed} attempt={attempt} {time.strftime('%H:%M:%S')}\n")
-            rc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode
+            log.flush()  # before Blender appends to the same file
+            try:
+                rc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, timeout=args.timeout).returncode
+            except subprocess.TimeoutExpired:
+                log.write(f"\n===== {tag}: no result after {args.timeout:.0f} s, Blender killed\n")
+                rc = None
             if rc == 0 and is_complete(seq_dir, seq_len, with_ref):
                 ok = True
                 break

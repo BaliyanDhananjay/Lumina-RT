@@ -81,6 +81,7 @@ The v2 run took 27.7 minutes for 20 epochs on the laptop GPU (about 83 s per epo
 7. **The disocclusion mask needed the camera's depth shift removed.** Forward camera motion changes every static surface's depth by about the same amount; without subtracting the per-image median shift, the median mask on static geometry sat at about 0.58 instead of about 1.
 8. **ONNX export needed two fixes.** The legacy TorchScript exporter (`dynamo=False`, opset 17) emitted dynamic shape arithmetic for the 1080p pad and an undeclared output shape, so a `StaticExport` wrapper (constant pad and crop, declared static shapes) produces fully static graphs; and ONNX Runtime's FP16 converter output was not topologically sorted, so the graph is sorted before `onnx.checker` runs with `full_check`. Demodulation, warping, the mask and remodulation stay outside the graph (the engine runs them in PyTorch).
 9. **ONNX Runtime pitfalls on Windows.** `onnxruntime-gpu` is pinned to 1.26.0, the last CUDA 12 build (1.27+ needs CUDA 13 and silently falls back to the CPU provider next to a cu124 PyTorch); `import torch` must come before `import onnxruntime` so torch's bundled CUDA / cuDNN DLLs are the ones loaded; `prefer_nhwc=1` took the 720p graph from 36 ms to 26.6 ms; CUDA graphs, workspace caps, fp32 I/O and channel padding did not help (padding to multiples of 8 was 1.9x slower); and the WDDM driver spills VRAM into system memory when PyTorch's cache and ORT's arenas coexist, so the export script releases PyTorch's cache between stages.
+10. **Launch overhead, not bandwidth, dominated the code around the network.** On this laptop each small PyTorch op costs about 15-20 µs to launch, and the warp + disocclusion stage built the same sampling grid four times per frame. Building it once and sampling history, depth and normals in one `grid_sample` (bit-identical, checked with `torch.equal`) took that stage from 4.0 ms to 1.2 ms. Uploading only the five network inputs from pinned memory, instead of all seven frame fields from pageable memory, took the upload from 3.6 ms to 1.1 ms. Together the whole engine went from 17.7 ms to 10.9 ms per frame (same GPU, same day, unchanged output; see the timing caveat under Runtime performance). Reading only the Combined part of the second-seed and reference EXRs (bit-identical) cut sequence decoding from 0.70 s to 0.48 s for training sequences and from 1.05 s to 0.57 s for validation sequences.
 
 ## Runtime performance
 
@@ -88,40 +89,47 @@ RTX 3060 Laptop GPU (6 GB), FP16 ONNX graphs (opset 17, static shapes, 1.6 MB ea
 
 | Graph | ORT kernels (mean, p99) | End to end, incl. host copies | Full engine pipeline | VRAM |
 |---|---:|---:|---:|---:|
-| 512x512 (viewer size) | **8.09 ms** (9.86), 123.6 FPS | 9.46 ms, 105.7 FPS | about 16.5 ms, about 60 FPS | 0.79 GB engine process (ORT session +0.55 GB) |
-| 1280x720 | 26.50 ms (27.9), 37.7 FPS | 29.33 ms, 34.1 FPS | about 37 ms (512 frame mirror-tiled up) | about 1.1 GB for ORT |
+| 512x512 (viewer size) | **8.09 ms** (9.86), 123.6 FPS | 9.46 ms, 105.7 FPS | **10.9 ms**, about 92 FPS | 0.81 GB engine process (ORT session +0.55 GB) |
+| 1280x720 | 26.50 ms (27.9), 37.7 FPS | 29.33 ms, 34.1 FPS | 32.2 ms (512 frame mirror-tiled up) | about 1.1 GB for ORT |
 | 1920x1080 | 61.00 ms (63.4), 16.4 FPS | 67.01 ms, 14.9 FPS | not measured | about 4.4 GB for ORT |
 
-"Full engine pipeline" is `runtime/denoiser_engine.py` end to end: upload, log-demodulation, warp, disocclusion mask, channel packing, the ONNX Runtime call, and remodulation, averaged over all validation frames. About 8.4 ms of the 16.5 ms is out-of-graph PyTorch work and synchronisation.
+"Full engine pipeline" is `runtime/denoiser_engine.py --smoke --sequences all` end to end: upload, log-demodulation, warp, disocclusion mask, channel packing, the ONNX Runtime call, and remodulation, averaged over all validation frames. About 3.1 ms of the 10.9 ms is PyTorch work outside the graph plus synchronisation; before the optimisations in finding 10 it was 8.8 ms of 17.7 ms. **Timing caveat:** the 10.9 ms and 32.2 ms figures were captured on an idle GPU just before two last edits that change no GPU work (the ONNX Runtime session now forbids silent CPU fallback, and asynchronous copies are restricted to CUDA targets). The final code reproduces the same PSNR / SSIM, but its own timing run was disturbed by another application using the GPU, so one more idle-GPU timing pass is still to be run before this branch is merged to `main`.
 
-**The blueprint's latency targets were missed.** The targets were 4.5 ms at 720p and 8.0 ms at 1080p; the measured 26.5 ms and 61.0 ms are 5.9x and 7.6x over. The network costs 164 GFLOP per 720p frame (371 GFLOP at 1080p) and ONNX Runtime sustains about 6 TFLOP/s on this GPU, so the targets would need about 36 and 46 TFLOP/s. The full-resolution convolutions are 52% of the multiply-accumulates. Closing the gap takes a network with roughly 5-8x fewer FLOPs or TensorRT; this release keeps the ONNX Runtime baseline. Numbers rise when the GPU is shared: a re-run of the engine smoke test while the desktop was keeping the 3D engine about 40% busy (utilisation sampled right after the run) measured 25.7 ms mean for the full pipeline, with the ORT kernel median still at 8.3 ms.
+**The blueprint's latency targets were missed.** The targets were 4.5 ms at 720p and 8.0 ms at 1080p; the measured 26.5 ms and 61.0 ms are 5.9x and 7.6x over. The network costs 164 GFLOP per 720p frame (371 GFLOP at 1080p) and ONNX Runtime sustains about 6 TFLOP/s on this GPU, so the targets would need about 36 and 46 TFLOP/s. The full-resolution convolutions are 52% of the multiply-accumulates. Closing the gap takes a network with roughly 5-8x fewer FLOPs or TensorRT; this release keeps the ONNX Runtime baseline. All timings here were taken with the GPU otherwise idle; they rise when other applications share it, and the viewer's telemetry panel shows the live per-stage breakdown.
 
 **Parity.** The ONNX Runtime FP16 engine reproduces `best_v2.pt` on the whole validation set (26.96 dB / 0.644 full, 25.50 / 0.482 spatial-only, no NaN or Inf values). At 720p and 1080p the FP16 graphs stay within about 1e-2 log units of PyTorch (display PSNR against PyTorch 74.8 dB); the FP32 graphs match to 4e-6.
 
 ## Verification
 
-**87 automated tests, all passing** (`unittest`, one file per phase):
+**98 automated tests, all passing** (`unittest`, one file per phase):
 
 | Suite | Tests | Covers |
 |---|---:|---|
-| `tests/test_phase2.py` | 23 | model (exact parameter count, zero-init blend, odd sizes, FP16), warping and disocclusion mask, dataset conventions (normals, flow), flip / rotation augmentation, losses, an 8-frame FP16 recurrent pass |
-| `tests/test_phase3.py` | 36 | display transform and metrics, TBPTT unroll, relative L2, Noise2Noise pairing, edge-aware terms, gradient accumulation, fine-tune profiles, validation, checkpoints and resume, command line |
-| `tests/test_phase4.py` | 14 | export contract and static shapes, FP16 graph, ORT CUDA parity, the locked checkpoint and profile, the 512 viewer graph |
-| `tests/test_phase5.py` | 14 | engine pipeline against the training pipeline, viewer pixel logic, a headless self-test that drives the real GUI |
+| `tests/test_phase2.py` | 25 | model (exact parameter count, zero-init blend, odd sizes, FP16), warping and disocclusion mask, dataset conventions (normals, flow), flip / rotation augmentation and its randomness, the fast EXR reader, losses, an 8-frame FP16 recurrent pass |
+| `tests/test_phase3.py` | 42 | display transform and metrics (exact bias / flicker values, NaN handling), TBPTT unroll, relative L2, Noise2Noise pairing of every loss term, edge-aware terms, gradient accumulation and the fp16 unscale-then-clip order, fine-tune profiles and argument checks, validation, checkpoints, resume and the guards that keep a run from overwriting another run's files |
+| `tests/test_phase4.py` | 15 | export contract and static shapes, FP16 graph, ORT CUDA parity, the locked checkpoint and every setting it was trained with, the 512 viewer graph |
+| `tests/test_phase5.py` | 16 | engine pipeline against the training pipeline, pinned inputs-only upload, mirror tiling, viewer pixel logic, seek replay equal to sequential playback, a headless self-test that drives the real GUI |
 
-**7-bug mutation testing.** `tests/mutation_check.py` copies the code to a temporary directory (the dataset and checkpoints are linked in, never copied or modified, so the working tree stays untouched), injects one realistic one-line bug at a time, and requires the matching test target to fail. It first confirms that the unmutated copy passes.
+Tests that compare against the shipped model (`checkpoints/best_v2.pt` and its ONNX graphs) report themselves as skipped when those files are absent.
 
-| | Injected bug | First failing test |
+**12-bug mutation testing.** `tests/mutation_check.py` copies the code and checkpoints to a temporary directory and points the copy's config at the real dataset (read only, nothing is linked), so the working tree is never touched. It then injects one realistic one-line bug at a time and requires the test named for that bug to fail. It first confirms that every target test passes, unskipped, on the unmutated copy; a timeout, crash or skip is reported as a harness problem, never as a catch.
+
+| | Injected bug | Caught by |
 |---|---|---|
 | M1 | motion-vector y sign not flipped (y-up against y-down) | `test_phase2` `test_augmented_warp_still_matches_the_augmented_frame` |
 | M2 | view-space normals keep Blender's +Y up | `test_phase2` `test_normal_rules_agree_with_the_geometry_for_every_flip_and_rotation` |
-| M3 | Noise2Noise target is the *same* seed's frame | `test_phase3` `test_loss_pairs_each_prediction_with_the_other_seed` |
+| M3 | Noise2Noise L1 target is the *same* seed's frame | `test_phase3` `test_loss_pairs_each_prediction_with_the_other_seed` |
 | M4 | disocclusion mask without the camera depth shift | `test_phase2` `test_mask_is_high_on_static_geometry_and_low_on_a_disocclusion` |
 | M5 | recurrent history not detached at the TBPTT boundary | `test_phase3` `test_chunked_backward_equals_one_graph_with_the_same_truncation` |
 | M6 | ONNX export pads 1080p with replicate instead of reflect | `test_phase4` `test_ort_cuda_matches_pytorch_in_fp32_and_fp16` |
 | M7 | engine feeds history and noisy channels swapped | `test_phase5` `test_network_input_matches_the_training_pipeline` |
+| M8 | relative-L2, the shipped recipe's main term, scores a run against its own seed | `test_phase3` `test_the_shipped_recipe_pairs_relative_l2_across_the_seeds_and_temporal_within_each_run` |
+| M9 | fp16 gradients clipped before the GradScaler unscales them | `test_phase3` `test_optimizer_step_unscales_before_it_clips` |
+| M10 | flicker averaged over T instead of the T - 1 frames with a predecessor | `test_phase3` `test_bias_and_flicker_on_a_known_clip` |
+| M11 | training augmentation never rotates | `test_phase2` `test_training_items_draw_every_flip_rotation_and_varied_crops` |
+| M12 | a fresh run overwrites an existing `best_<tag>.pt` | `test_phase3` `test_a_fresh_run_never_overwrites_an_existing_best_checkpoint` |
 
-All 7 are caught. The first run of the harness caught only 6: M3 passed every test. `TestNoise2NoisePairing` was added to close that gap.
+All 12 are caught. The first version of the harness had M1–M7 and caught only 6: M3 passed every test until `TestNoise2NoisePairing` was added. M8–M12 were added after a review of the test suite found no test that checked those behaviours; each has its own new test.
 
 ## Quickstart
 
@@ -132,21 +140,23 @@ The trained weights (`checkpoints/`), the dataset (`dataset/`, 31 GB) and the tr
 ```powershell
 # environment (install the CUDA 12.4 build of PyTorch first; constraints.txt pins onnxruntime-gpu to 1.26.0)
 python -m venv RT
-RT\Scripts\python.exe -m pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124
+RT\Scripts\python.exe -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
 RT\Scripts\python.exe -m pip install -c constraints.txt -r requirements.txt
 
-# dataset (needs Blender; found in C:\Program Files\Blender Foundation, or pass --blender / set LUMINART_BLENDER)
+# dataset (Blender is found on PATH or in C:\Program Files\Blender Foundation; or pass --blender / set LUMINART_BLENDER)
 RT\Scripts\python.exe data_gen\generate_dataset.py
-blender --background --python data_gen\add_val_references.py -- --dataset dataset   # blender = your blender.exe; adds 512-SPP references for frames 1-7
-RT\Scripts\python.exe data_gen\check_dataset.py --dataset dataset
+& "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe" --background --factory-startup --python-exit-code 1 --python data_gen\add_val_references.py -- --dataset dataset   # 512-SPP references for frames 1-7
+RT\Scripts\python.exe data_gen\check_dataset.py
+RT\Scripts\python.exe data_gen\mvcheck.py dataset\train\seq_0000   # motion-vector convention check on real frames
 
 # training: base model, unbiased fine-tune, shipped v2 recipe (writes checkpoints\best_v2_locked.pt)
 RT\Scripts\python.exe src\train.py
 RT\Scripts\python.exe src\train.py --finetune-from checkpoints\last.pt --tag unbiased
 RT\Scripts\python.exe src\train.py --tag v2_locked
 
-# static FP16 ONNX export + parity, validation, latency and VRAM benchmarks
-RT\Scripts\python.exe src\export_onnx.py [--checkpoint checkpoints\best_v2_locked.pt] [--only 512]
+# static FP16 ONNX export + parity, validation, latency and VRAM benchmarks (of checkpoints\best_v2.pt, into checkpoints\)
+RT\Scripts\python.exe src\export_onnx.py [--only 512]
+RT\Scripts\python.exe src\export_onnx.py --checkpoint checkpoints\best_v2_locked.pt --out-dir exports\v2_locked   # a retrained model, kept apart
 
 # engine smoke test on all validation sequences, then the viewer
 RT\Scripts\python.exe runtime\denoiser_engine.py --smoke --sequences all
@@ -160,7 +170,7 @@ RT\Scripts\python.exe tests\test_phase5.py
 RT\Scripts\python.exe tests\mutation_check.py
 ```
 
-`export_onnx.py` exports `best_v2.pt` by default; re-training with `--tag v2_locked` uses the same recipe as the shipped checkpoint (a test checks the profile against the settings stored in that checkpoint) but is not guaranteed to be bit-exact. `data_gen\add_camera_meta.py` only back-fills camera rotations into datasets rendered before they were recorded; a fresh render already contains them.
+`export_onnx.py` exports `best_v2.pt` by default; the tests and the viewer expect the shipped graphs in `checkpoints\`, so export a retrained model with `--out-dir` (and pass `--onnx` to the viewer). Re-training with `--tag v2_locked` uses the same recipe as the shipped checkpoint (a test checks every stored setting against the profile) but is not guaranteed to be bit-exact. A run never writes over another run's files: a fresh run refuses to start while its `best_<tag>.pt` or `last_<tag>.pt` exists, and `--resume` refuses a checkpoint whose tag or recipe differs from the command line. `data_gen\add_camera_meta.py` only back-fills camera rotations into datasets rendered before they were recorded; a fresh render already contains them.
 
 **Viewer controls.** Pick the sequence, play / pause / step / scrub (Space, Left / Right), toggle *Full temporal* against *Spatial-Only* (the history resets), choose Split Compare (drag on the image to move the wipe) or one of nine single views (1-SPP input, denoised, 512-SPP reference, absolute-error heatmap, albedo, normals, depth, disocclusion mask, motion vectors), and adjust exposure. The telemetry panel shows the provider and precision, ORT kernel time and the per-stage pipeline breakdown, process VRAM, and live PSNR / SSIM against the 512-SPP reference.
 
@@ -168,7 +178,8 @@ RT\Scripts\python.exe tests\mutation_check.py
 
 ```
 configs/default.yaml     data, model, training settings and the fine-tune profiles (unbiased, v2, v2_locked)
-data_gen/                Blender scene generator, EXR renderer, dataset driver, back-fill scripts, dataset checker
+data_gen/                Blender scene generator, EXR renderer, dataset driver, back-fill scripts, dataset and motion-vector checks,
+                         and verify_exr.py, the EXR loader that src/ and runtime/ import
 src/model.py             recurrent U-Net
 src/dataset.py           EXR loading, demodulation, view-space normals, synchronised augmentation
 src/warping.py           motion-vector warp and disocclusion mask
@@ -176,7 +187,7 @@ src/losses.py            Noise2Noise losses (relative L2, L1, edge-aware terms, 
 src/train.py             TBPTT training, accumulation, ACES + sRGB validation, checkpoints, TensorBoard
 src/export_onnx.py       static FP16 ONNX export, parity, latency and VRAM benchmarks
 runtime/                 ONNX Runtime engine (history, IOBinding, telemetry) and the ModernGL + ImGui viewer
-tests/                   87 tests (phases 2-5) and the mutation harness
+tests/                   98 tests (phases 2-5) and the mutation harness
 docs/                    images used by this README
 ```
 
@@ -192,7 +203,7 @@ docs/                    images used by this README
 
 **Future work (v3)**
 
-- Fuse the out-of-graph pre- and post-processing (demodulation, warp, mask, packing, remodulation) into custom CUDA / Triton kernels; it is about half of the engine's 16.5 ms.
+- Fuse the remaining pre- and post-processing outside the graph (demodulation, warp, mask, packing, remodulation) into custom CUDA / Triton kernels; it is now about 3 ms of the engine's 10.9 ms, mostly kernel-launch overhead.
 - Try the TensorRT execution provider.
 - A lighter U-Net with fewer full-resolution channels, which account for 52% of the multiply-accumulates.
 - Virtual-image motion vectors for mirror reflections.

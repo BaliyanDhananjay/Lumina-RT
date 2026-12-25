@@ -32,9 +32,10 @@ from warping import warp  # noqa: E402
 
 CFG = yaml.safe_load((ROOT / "configs" / "default.yaml").read_text())
 EPS = CFG["data"]["epsilon"]
-SEQ19 = ROOT / "dataset" / "val" / "seq_0019"
+VAL = {p.name: p for p in D.list_sequences()}                    # the validation sequences under data.dataset_dir of the config
+SEQ19 = VAL.get("seq_0019")
 ONNX = D.DEFAULT_ONNX
-HAVE = torch.cuda.is_available() and ONNX.exists() and SEQ19.exists() and (ROOT / "checkpoints" / "best_v2.pt").exists()
+HAVE = torch.cuda.is_available() and ONNX.exists() and SEQ19 is not None and (ROOT / "checkpoints" / "best_v2.pt").exists()
 NEED = "needs CUDA, checkpoints/best_v2.pt, checkpoints/luminart_512_fp16.onnx and dataset/val/seq_0019"
 
 
@@ -45,6 +46,11 @@ class TestEngine(unittest.TestCase):
         cls.engine = D.DenoiserEngine()
         cls.seq = D.Sequence(SEQ19, with_ref=True, with_b=True).load_all()
         cls.sample = LuminaDataset("val").load(19)
+
+    @classmethod
+    def tearDownClass(cls):
+        del cls.engine, cls.seq, cls.sample                                  # free the ORT session and PyTorch's cache before the next
+        torch.cuda.empty_cache()                                             # classes start GPU processes of their own
 
     def setUp(self):
         self.engine.set_temporal(True)
@@ -106,7 +112,7 @@ class TestEngine(unittest.TestCase):
         e.denoise(seq.frame(0))
         skip = e.denoise(seq.frame(5))                              # a skipped / sought frame: the flow would not match the stored history
         self.assertEqual((skip.history_used, skip.history_reset), (False, "discontinuity"))
-        other = D.Sequence(ROOT / "dataset" / "val" / "seq_0000", with_ref=False)
+        other = D.Sequence(VAL["seq_0000"], with_ref=False)
         e.denoise(seq.frame(6))
         sw = e.denoise(replace(other.frame(7), index=7))            # another sequence: never reuse this one's history
         self.assertEqual((sw.history_used, sw.history_reset), (False, "discontinuity"))
@@ -121,6 +127,7 @@ class TestEngine(unittest.TestCase):
                 tm = res.timings
                 self.assertEqual(set(tm), set(D.STAGES) | {"total"})
                 self.assertGreater(tm["denoise"], 0.5)
+                self.assertTrue(all(tm[k] > 0.0 for k in D.STAGES), tm)                 # every stage is timed (a missing one would be 0)
                 self.assertAlmostEqual(sum(tm[k] for k in D.STAGES), tm["total"], delta=0.5)
         snap = self.engine.vram_snapshot()
         self.assertGreater(snap["device_total_gb"], 5.0)
@@ -144,11 +151,21 @@ class TestEngine(unittest.TestCase):
         self.assertAlmostEqual(f7, next(r for r in rows if r["key"] == (0, 7))["psnr"][1], delta=0.02)    # the seq_0019 frame 7 number (24.00 dB)
         self.assertEqual(res["nonfinite"], 0)
 
+    def test_upload_is_inputs_only_from_pinned_memory_and_the_precision_label(self):
+        fr = self.seq.frame(2)
+        self.assertTrue(all(getattr(fr, k).is_pinned() for k in (*D.INPUT_FIELDS, "ref", "noisy_b")))   # the cache is page-locked
+        res = self.engine.denoise(fr)
+        self.assertTrue(all(getattr(res.inputs, k).is_cuda for k in D.INPUT_FIELDS))
+        self.assertIsNone(res.inputs.ref)                                    # the reference and the second seed are never uploaded
+        self.assertIsNone(res.inputs.noisy_b)
+        self.assertEqual(self.engine.precision, "FP16")
+
     def test_fp32_io_graph_does_not_alias_its_output_buffer(self):
         path = ROOT / "checkpoints" / "luminart_512_fp32.onnx"
         if not path.exists():
             self.skipTest("luminart_512_fp32.onnx not exported")
         e = D.DenoiserEngine(path)
+        self.assertEqual(e.precision, "FP32")
         r0 = e.denoise(self.seq.frame(0))
         log0 = r0.log.clone()
         e.denoise(self.seq.frame(1))                                 # overwrites the bound output buffer ...
@@ -204,6 +221,14 @@ class TestViewerPixels(unittest.TestCase):
         a = torch.rand(3, 6, 6)
         self.assertEqual(float(V.error_heatmap(a, a).sum(0).max()), float(V.error_heatmap(a, a).sum(0).min()))   # no error: one flat colour
 
+    def test_mirror_tile_equals_numpy_symmetric_padding_in_the_engine_and_the_exporter(self):
+        import export_onnx as E
+        for fh, fw, h, w in ((512, 512, 720, 1280), (300, 400, 720, 1280), (5, 7, 23, 9), (4, 4, 4, 4)):
+            x = torch.randn(1, 2, fh, fw)
+            want = torch.from_numpy(np.pad(x.numpy(), ((0, 0), (0, 0), (0, h - fh), (0, w - fw)), mode="symmetric"))
+            for tile in (D.mirror_tile, E.mirror_tile):
+                self.assertTrue(torch.equal(tile(x, h, w), want), f"{tile.__module__} {fh}x{fw} -> {h}x{w}")
+
     @unittest.skipUnless(HAVE, NEED)
     def test_renderer_views_metrics_and_the_training_display_transform(self):
         engine = D.DenoiserEngine()
@@ -211,7 +236,8 @@ class TestViewerPixels(unittest.TestCase):
         for t in range(8):
             frame, result = seq.frame(t), engine.denoise(seq.frame(t))
         renderer = V.Renderer("cuda")
-        sources = renderer.prepare(frame, result)
+        ref_gpu = frame.ref.cuda()
+        sources = renderer.prepare(result, ref_gpu)
         self.assertEqual(set(sources), set(V.SPLIT_SOURCES) | {"Albedo", "View Normals", "Depth", "Disocclusion Mask", "Motion Vectors"})
         for mode in V.VIEW_MODES:
             img = renderer.compose(sources, mode, "1-SPP Noisy", "LuminaRT Denoised", 0.5)
@@ -220,14 +246,13 @@ class TestViewerPixels(unittest.TestCase):
         ref = frame.ref.cuda()[None]                                     # the viewer shows exactly train.py's display transform
         want = T.display(frame.noisy.cuda()[None], T.exposure_from_reference(ref))[0]
         self.assertTrue(torch.equal(sources["1-SPP Noisy"], want))
-        m = renderer.metrics(frame, result)                              # seq_0019 frame 7, noise seed A: the numbers of the grid captions
+        m = renderer.metrics(result, ref_gpu)                            # seq_0019 frame 7, noise seed A: the numbers of the grid captions
         self.assertAlmostEqual(m["noisy"][0], 10.71, delta=0.02)
         self.assertAlmostEqual(m["denoised"][0], 24.00, delta=0.02)
         self.assertGreater(m["denoised"][1], m["noisy"][1] + 0.3)
-        self.assertGreater(float(renderer.prepare(frame, result, ev=1.0)["LuminaRT Denoised"].mean()), float(sources["LuminaRT Denoised"].mean()))
-        none = replace(frame, ref=None)                                  # no reference (train sequences): grey placeholders, no metrics
-        self.assertIsNone(renderer.metrics(none, result))
-        self.assertEqual(tuple(renderer.prepare(none, result)["Abs Error Heatmap"].shape), (3, 512, 512))
+        self.assertGreater(float(renderer.prepare(result, ref_gpu, ev=1.0)["LuminaRT Denoised"].mean()), float(sources["LuminaRT Denoised"].mean()))
+        self.assertIsNone(renderer.metrics(result, None))                # no reference (train sequences): grey placeholders, no metrics
+        self.assertEqual(tuple(renderer.prepare(result, None)["Abs Error Heatmap"].shape), (3, 512, 512))
 
 
 @unittest.skipUnless(HAVE, NEED)
@@ -252,6 +277,12 @@ class TestViewerLogic(unittest.TestCase):
         self.assertEqual((app.result.frame_index, app.result.history_used, app.result.history_reset), (6, True, None))
         replayed = app.engine._prev.index
         self.assertEqual(replayed, 6)
+        seek6 = app.result.log.clone()                                   # ... and shows exactly what sequential playback produces
+        app.engine.reset_history()
+        for k in range(7):
+            sequential = app.engine.denoise(app.seq.frame(k))
+        torch.testing.assert_close(seek6, sequential.log, rtol=0, atol=1e-3)
+        app.last_done = None                                             # the engine's history was borrowed: let the app rebuild its own
         app.toggle_temporal(False)                                       # Spatial-Only
         app.update(time.perf_counter())
         self.assertEqual((app.result.history_used, app.result.history_reset), (False, "spatial-only"))
@@ -266,10 +297,13 @@ class TestViewerLogic(unittest.TestCase):
         app.seq.load_all()
         app.update(time.perf_counter())
         self.assertEqual((app.result.frame_index, app.result.history_reset, app.seq.name), (0, "start", app.sequences[0].name))
-        for mode in range(len(V.VIEW_MODES)):                            # every view mode composes a frame
+        app.playing, shown = False, set()
+        for mode in range(len(V.VIEW_MODES)):                            # every view mode composes its own frame
             app.view_mode, app.tex_dirty = mode, True
             app.update(time.perf_counter())
             self.assertEqual(app.rgba.shape, (512, 512, 4))
+            shown.add(app.rgba.tobytes())
+        self.assertEqual(len(shown), len(V.VIEW_MODES))
         app.engine.vram.stop()
 
 

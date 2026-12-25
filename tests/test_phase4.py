@@ -190,6 +190,24 @@ class TestLockedCheckpoint(unittest.TestCase):
                          (locked["epochs"], locked["learning_rate"], locked["accum_steps"], locked["batch_size"], "checkpoints/best_unbiased.pt"))
         self.assertEqual(a["loss_weight"], ["edge_gradient=0.0", "temporal=0.5"])
 
+    @unittest.skipUnless((ROOT / "checkpoints" / "best_v2.pt").exists(), "needs checkpoints/best_v2.pt")
+    def test_train_tag_v2_locked_reproduces_every_stored_setting(self):
+        """`train.py --tag v2_locked` must resolve to every setting best_v2.pt was trained with (not just the loss weights), so that a
+        later edit of configs/default.yaml cannot silently change the reproduction command."""
+        s = torch.load(ROOT / "checkpoints" / "best_v2.pt", map_location="cpu", weights_only=True)
+        args, cfg = E.T.parse_args(["--tag", "v2_locked"])
+        naming = {"tag", "profile", "loss_weight", "config", "ckpt_dir", "log_dir", "resume", "overwrite", "stop_after", "limit_train",
+                  "limit_val", "workers"}                                     # run names, paths, debug switches: not part of the recipe
+        mine = vars(args)
+        for key, value in s["args"].items():
+            if key not in naming:
+                self.assertEqual(mine.get(key, "<missing>"), value, key)
+        crit = E.T.LuminaLoss.from_config(cfg["training"])
+        self.assertEqual(crit.weights, s["loss_weights"])
+        self.assertEqual({"target_clamp": crit.target_clamp, "rel_l2_eps": crit.rel_l2_eps, "smooth_sigma": crit.smooth_sigma}, s["loss_cfg"])
+        self.assertEqual(cfg["model"], s["model_cfg"])
+        self.assertEqual(cfg["data"]["epsilon"], s["args"]["eps"])
+
 
 class TestViewerSizeGraph(unittest.TestCase):
     def test_naming_and_size_selection(self):

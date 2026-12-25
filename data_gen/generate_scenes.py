@@ -10,7 +10,7 @@ so Cycles can evaluate the previous/next frame transforms for the Vector pass on
 the first and last rendered frame as well.
 
 Usage (standalone, mostly for debugging):
-    blender --background --python data_gen/generate_scenes.py -- --seed 3 --save-blend scene.blend
+    blender --background --factory-startup --python-exit-code 1 --python data_gen/generate_scenes.py -- --seed 3 --save-blend scene.blend
 """
 import math
 import random

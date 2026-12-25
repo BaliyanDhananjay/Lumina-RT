@@ -63,6 +63,7 @@ from warping import warp  # noqa: E402
 IN_NAME, OUT_NAME, OPSET = "features", "denoised_log", 17
 TARGETS_MS = {720: 4.5, 1080: 8.0}  # blueprint Phase 4: single-frame inference latency per target height
 VIEWER_SIZE = (512, 512)            # the validation / viewer frame size: luminart_512_{fp32,fp16}.onnx (no blueprint latency target)
+DEFAULT_CKPT = "checkpoints/best_v2.pt"  # the shipped model; any other checkpoint must be exported with --out-dir
 TORCH_DT = {"tensor(float16)": torch.float16, "tensor(float)": torch.float32}
 NP_DT = {"tensor(float16)": np.float16, "tensor(float)": np.float32}
 
@@ -132,6 +133,29 @@ def describe_graph(proto):
     return ops, dtypes, io
 
 
+def describe_casts(proto):
+    """What the Cast nodes of a converted graph do: '4 Resize scales, 1 Pad amounts' ('other' would be a compute node left in FP32)."""
+    uses = {}
+    for n in proto.graph.node:
+        for k, name in enumerate(n.input):
+            uses.setdefault(name, []).append((n.op_type, k))
+    graph_in, graph_out = {i.name for i in proto.graph.input}, {o.name for o in proto.graph.output}
+    kinds = Counter()
+    for n in proto.graph.node:
+        if n.op_type != "Cast":
+            continue
+        consumers = uses.get(n.output[0], [])
+        if n.input[0] in graph_in or n.output[0] in graph_out:
+            kinds["I/O boundary"] += 1
+        elif consumers and all(c == ("Resize", 2) for c in consumers):
+            kinds["Resize scales"] += 1
+        elif consumers and all(c == ("Pad", 1) for c in consumers):
+            kinds["Pad amounts"] += 1
+        else:
+            kinds["other"] += 1
+    return ", ".join(f"{v} {k}" for k, v in kinds.items()) or "none"
+
+
 def load_model(path, device):
     state = torch.load(path, map_location="cpu", weights_only=True)
     model = LuminaRTNet.from_config(state["model_cfg"])
@@ -144,7 +168,7 @@ def export_fp32(model, h, w, path, meta):
     import onnx
     net = StaticExport(copy.deepcopy(model).float().eval(), h, w)
     dummy = torch.randn(1, 14, h, w, device=next(net.parameters()).device)
-    with warnings.catch_warnings():
+    with warnings.catch_warnings(), torch.no_grad():  # no autograd: the trace would keep every activation (GBs at 1080p)
         warnings.simplefilter("ignore")  # TracerWarning: the core's pad branch is specialised to this (already padded) shape
         torch.onnx.export(net, (dummy,), str(path), opset_version=OPSET, input_names=[IN_NAME], output_names=[OUT_NAME],
                           do_constant_folding=True, dynamo=False)
@@ -208,7 +232,7 @@ def to_fp16(proto32, path, meta, keep_io_types=False):
     topo_sort(proto.graph)
     dims = [d.dim_value for d in proto32.graph.input[0].type.tensor_type.shape.dim]
     proto = declare_static(proto, dims[2], dims[3])
-    stamp(proto, {**meta, "luminart.precision": "fp16" + (" (fp32 I/O)" if keep_io_types else "")})
+    stamp(proto, {**meta, "luminart.precision": "fp16" + (" (fp32 I/O)" if keep_io_types else ""), "luminart.resolution": f"{dims[3]}x{dims[2]}"})
     assert_static(proto, dims[2], dims[3])
     onnx.checker.check_model(proto, full_check=True)
     onnx.save(proto, str(path))
@@ -232,9 +256,10 @@ def make_session(path, *, nhwc=True, cuda_graph=False, tf32=False):
     ort.preload_dlls(directory=str(Path(torch.__file__).parent / "lib"))  # no-op once torch is imported, kept for standalone use
     options = ort.SessionOptions()
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")  # a node without a CUDA kernel fails loudly here
     cuda = {"device_id": 0, "use_tf32": int(tf32), "cudnn_conv_algo_search": "EXHAUSTIVE", "prefer_nhwc": int(nhwc),
             "enable_cuda_graph": int(cuda_graph)}
-    sess = ort.InferenceSession(str(path), options, providers=[("CUDAExecutionProvider", cuda), "CPUExecutionProvider"])
+    sess = ort.InferenceSession(str(path), options, providers=[("CUDAExecutionProvider", cuda)])
     require_cuda(sess)
     return sess
 
@@ -280,11 +305,12 @@ class OrtNet:
 # parity
 # --------------------------------------------------------------------------- #
 def mirror_tile(x, h, w):
-    """[1, C, 512, 512] -> [1, C, h, w] by mirrored tiling (keeps real statistics, no hard seams)."""
-    size = x.shape[-1]
+    """[B, C, fh, fw] -> [B, C, h, w] (h >= fh, w >= fw) by mirrored tiling (keeps real statistics, no hard seams); the same
+    as runtime/denoiser_engine.mirror_tile and numpy's pad(mode="symmetric")."""
+    fh, fw = x.shape[-2:]
     rows = []
-    for iy in range(-(-h // size)):
-        row = torch.cat([x.flip(-1) if ix % 2 else x for ix in range(-(-w // size))], dim=-1)
+    for iy in range(-(-h // fh)):
+        row = torch.cat([x.flip(-1) if ix % 2 else x for ix in range(-(-w // fw))], dim=-1)
         rows.append(row.flip(-2) if iy % 2 else row)
     return torch.cat(rows, dim=-2)[..., :h, :w].contiguous()
 
@@ -311,6 +337,7 @@ def parity(model, feats, h, w, graphs, eps, nhwc=True):
     lin_ref = remodulate(ref, alb, guard, eps)
     exposure = T.exposure_from_reference(lin_ref)
     ref_display = T.display(lin_ref, exposure)
+    release()  # the full-size PyTorch reference pass leaves GBs cached: free them before ORT allocates its arenas
     out = {}
     for label, path in graphs.items():
         bound = Bound(make_session(path, nhwc=nhwc), h, w)
@@ -382,7 +409,8 @@ def conv_gflops(model, h, w):
 
 def process_vram_gb():
     """Dedicated GPU memory of THIS process (WDDM per-process counter; nvidia-smi / NVML do not work on this machine)."""
-    ps = f"(Get-Counter '\\GPU Process Memory(pid_{os.getpid()}*)\\Dedicated Usage').CounterSamples | Measure-Object CookedValue -Sum | Select-Object -ExpandProperty Sum"
+    ps = (f"(Get-Counter '\\GPU Process Memory(pid_{os.getpid()}_*)\\Dedicated Usage').CounterSamples"  # pid_1049_* must not match pid 10492
+          " | Measure-Object CookedValue -Sum | Select-Object -ExpandProperty Sum")
     try:
         return float(subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=60).stdout.strip()) / 1e9
     except (ValueError, subprocess.TimeoutExpired):
@@ -433,7 +461,7 @@ def print_validation(results):
     print(f"    {'':34s}{'full PSNR / SSIM':>20s}{'frame 0':>18s}{'frame 7':>18s}{'spatial-only':>18s}{'bias':>9s}{'flicker':>9s}   seq_0019 f7 (seed A)")
     for label, (metrics, rows) in results.items():
         v = metrics["variants"]
-        f7 = next(r for r in rows if r["key"] == (19, 7))["psnr"][1]
+        f7 = next((r["psnr"][1] for r in rows if r["key"] == (19, 7)), float("nan"))
         full, sp = v["full"], v["spatial"]
         print(f"    {label:34s}{full['psnr']:11.2f} /{full['ssim']:6.3f}{full['psnr_frame'][0]:11.2f} /{full['ssim_frame'][0]:6.3f}"
               f"{full['psnr_frame'][7]:11.2f} /{full['ssim_frame'][7]:6.3f}{sp['psnr']:11.2f} /{sp['ssim']:6.3f}"
@@ -454,13 +482,13 @@ def tag_for(h, w):
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="Export best_v2.pt to static FP16 ONNX graphs, verify and benchmark them.")
     ap.add_argument("--config", default="configs/default.yaml")
-    ap.add_argument("--checkpoint", default="checkpoints/best_v2.pt")
+    ap.add_argument("--checkpoint", default=DEFAULT_CKPT, help=f"default {DEFAULT_CKPT}; any other checkpoint needs --out-dir")
     ap.add_argument("--out-dir", default=None, help="default: the directory of export.onnx_fp16_path (checkpoints/)")
     ap.add_argument("--only", default=None, metavar="TAGS",
                     help="comma list of sizes to export / verify / benchmark: 720p, 1080p, 512 (default: all three). "
                          "`--only 512` leaves the existing 720p / 1080p files untouched")
     ap.add_argument("--keep-io-fp32", action="store_true", help="fp32 input / output with Casts at the boundary instead of fp16 I/O")
-    ap.add_argument("--no-nhwc", action="store_true", help="ORT default NCHW layout (prefer_nhwc is on by default: ~2x faster here)")
+    ap.add_argument("--no-nhwc", action="store_true", help="ORT default NCHW layout (prefer_nhwc is on by default: 36 -> 26.6 ms at 720p here)")
     ap.add_argument("--cuda-graph", action="store_true", help="enable_cuda_graph for the IOBinding benchmark")
     ap.add_argument("--sweep", action="store_true", help="also compare provider options / precisions at the first size")
     ap.add_argument("--skip-parity", action="store_true")
@@ -476,7 +504,9 @@ def select_sizes(cfg, only=None):
     """[(h, w)] to process: the config's target resolutions (listed as [W, H]) plus the 512 x 512 validation / viewer size."""
     known = {tag_for(h, w): (h, w) for w, h in cfg["export"]["target_resolutions"]}
     known[tag_for(*VIEWER_SIZE)] = VIEWER_SIZE
-    wanted = [t.strip() for t in only.split(",")] if only else list(known)
+    if only is not None and not only.strip():
+        raise SystemExit("--only needs at least one size: " + ", ".join(known))
+    wanted = list(dict.fromkeys(t.strip() for t in only.split(","))) if only else list(known)  # de-duplicated, in the given order
     bad = [t for t in wanted if t not in known]
     if bad:
         raise SystemExit(f"unknown size(s) {bad}: choose from {list(known)}")
@@ -492,6 +522,10 @@ def main():
     import onnxruntime as ort
     device = torch.device("cuda")
     ckpt = resolve(args.checkpoint)
+    default_out = resolve(cfg["export"]["onnx_fp16_path"]).parent
+    if args.out_dir is None and (ckpt != resolve(DEFAULT_CKPT) or args.keep_io_fp32):
+        sys.exit(f"--checkpoint {args.checkpoint} / --keep-io-fp32 would overwrite the shipped graphs in {default_out} (the tests, the engine and "
+                 "the viewer use them): pass --out-dir DIR")
     model, state = load_model(ckpt, device)
     eps, nhwc = cfg["data"]["epsilon"], not args.no_nhwc
     full = state["val"]["variants"]["full"]
@@ -499,7 +533,7 @@ def main():
     print(f"checkpoint {ckpt.name}: epoch {state['epoch']}, {sum(p.numel() for p in model.parameters()):,} parameters, "
           f"validation full {full['psnr']:.2f} dB / {full['ssim']:.3f}, sha256 {sha256(ckpt)[:16]}", flush=True)
     meta = contract_meta(state, ckpt, eps)
-    out_dir = resolve(args.out_dir) if args.out_dir else resolve(cfg["export"]["onnx_fp16_path"]).parent
+    out_dir = resolve(args.out_dir) if args.out_dir else default_out
     out_dir.mkdir(parents=True, exist_ok=True)
     sizes = select_sizes(cfg, args.only)
 
@@ -508,19 +542,28 @@ def main():
     for h, w in sizes:
         tag = tag_for(h, w)
         p32, p16 = (out_dir / tagged(cfg["export"][k], tag).name for k in ("onnx_fp32_path", "onnx_fp16_path"))
-        proto32 = export_fp32(model, h, w, p32, meta)
-        proto16 = to_fp16(proto32, p16, meta, keep_io_types=args.keep_io_fp32)
+        t32, t16 = (p.with_name(p.stem + ".partial.onnx") for p in (p32, p16))  # an existing pair is replaced only once both new files check out
+        try:
+            proto32 = export_fp32(model, h, w, t32, meta)
+            proto16 = to_fp16(proto32, t16, meta, keep_io_types=args.keep_io_fp32)
+            for t in (t32, t16):
+                onnx.checker.check_model(str(t), full_check=True)  # again from the file on disk, not from the in-memory proto
+            os.replace(t32, p32)
+            os.replace(t16, p16)
+        finally:
+            for t in (t32, t16):
+                t.unlink(missing_ok=True)
         graphs[(h, w)] = (p32, p16)
         for p, proto in ((p32, proto32), (p16, proto16)):
             ops, dtypes, io = describe_graph(proto)
             print(f"  {p.name:28s} {p.stat().st_size / 1e6:6.2f} MB | initializers {dict(dtypes)} | io {io}", flush=True)
             print(f"  {'':28s} nodes {dict(ops)}", flush=True)
-            onnx.checker.check_model(str(p), full_check=True)  # again from the file on disk, not from the in-memory proto
-        print(f"  {w}x{h}: onnx.checker (full_check) clean for both graphs, also after reloading them from disk; FP16 graph keeps no compute node "
-              f"in FP32 (its {describe_graph(proto16)[0].get('Cast', 0)} Cast nodes only feed Resize's fp32 `scales`; this network has no LayerNorm)", flush=True)
+        print(f"  {w}x{h}: onnx.checker (full_check) clean for both graphs, also after reloading them from disk; the FP16 graph keeps no "
+              f"compute node in FP32: its Cast nodes are {describe_casts(proto16)}", flush=True)
 
     if not args.skip_parity:
         print("\n== 2. numerical parity at the delivered resolutions (real validation frame, mirror-tiled; PyTorch FP32, TF32 off) ==", flush=True)
+        release()
         torch.backends.cudnn.allow_tf32 = False
         torch.backends.cuda.matmul.allow_tf32 = False
         feats = real_features(model, cfg, device=device)
@@ -547,7 +590,7 @@ def main():
                 to_fp16(proto32, q16, meta, keep_io_types=args.keep_io_fp32)
                 results = validation_parity(model, cfg, q32, q16, args.workers, nhwc)
         print_validation(results)
-        print(f"  stored in best_v2.pt: full {full['psnr']:.2f} dB / {full['ssim']:.3f}, frame 0 {full['psnr_frame'][0]:.2f} / {full['ssim_frame'][0]:.3f}, "
+        print(f"  stored in {ckpt.name}: full {full['psnr']:.2f} dB / {full['ssim']:.3f}, frame 0 {full['psnr_frame'][0]:.2f} / {full['ssim_frame'][0]:.3f}, "
               f"frame 7 {full['psnr_frame'][7]:.2f} / {full['ssim_frame'][7]:.3f}", flush=True)
 
     if not args.skip_bench:
@@ -558,10 +601,11 @@ def main():
         summary = []
         for h, w in sizes:
             x = mirror_tile(feats["x"], h, w)
-            gflops = conv_gflops(model, -(-h // 16) * 16, w)
-            base = process_vram_gb()
+            gflops = conv_gflops(model, -(-h // 16) * 16, -(-w // 16) * 16)
+            release()
+            base = process_vram_gb()  # CUDA context + model + this frame, the PyTorch cache released
             ms_gpu, bound = bench_iobinding(graphs[(h, w)][1], h, w, x, args.warmup, args.iters, nhwc=nhwc, cuda_graph=args.cuda_graph)
-            vram = process_vram_gb()  # this one session (the PyTorch cache was released): ORT arena + cuDNN workspaces + CUDA context
+            vram = process_vram_gb()  # + this one session: ORT arena + cuDNN workspaces
             finite = bool(torch.isfinite(bound.y).all())
             del bound
             release()
@@ -573,7 +617,7 @@ def main():
             ok = s_gpu["mean"] < TARGETS_MS[h] if h in TARGETS_MS else None
             print(f"    target < {TARGETS_MS[h]} ms: {'MET' if ok else 'NOT MET'} (mean {s_gpu['mean']:.2f} ms = {s_gpu['mean'] / TARGETS_MS[h]:.1f}x the target)"
                   if ok is not None else "    no blueprint latency target at this size (it is the validation / viewer resolution)", flush=True)
-            summary.append((h, w, s_gpu, s_e2e, vram, ok))
+            summary.append((h, w, s_gpu, s_e2e, vram, vram - base, ok))
             if args.sweep and (h, w) == sizes[0]:
                 print("\n  provider / precision sweep at this resolution (15 warm-up + 100 timed, median ms):", flush=True)
                 with tempfile.TemporaryDirectory() as tmp:
@@ -585,17 +629,17 @@ def main():
                                            ("fp16 graph, NHWC + CUDA graph", graphs[(h, w)][1], {"nhwc": True, "cuda_graph": True}),
                                            ("fp16 graph, fp32 I/O, NHWC", io32, {"nhwc": True})):
                         try:
-                            ms, _ = bench_iobinding(path, h, w, x, 15, 100, **o)
+                            ms = bench_iobinding(path, h, w, x, 15, 100, **o)[0]  # the session is dropped at once, so release() can free it
                             print(f"    {label:32s}{np.median(ms):8.2f}  (mean {np.mean(ms):.2f}, min {np.min(ms):.2f})", flush=True)
                         except Exception as exc:  # noqa: BLE001 - a provider option may be unsupported; report and continue
                             print(f"    {label:32s} failed: {str(exc)[:100]}", flush=True)
                         release()
             release()
         print("\nsummary:", flush=True)
-        for h, w, s_gpu, s_e2e, vram, ok in summary:
+        for h, w, s_gpu, s_e2e, vram, ort_gb, ok in summary:
             verdict = "no blueprint target" if ok is None else f"target {TARGETS_MS[h]} ms {'MET' if ok else 'NOT MET'}"
             print(f"  {w}x{h}: GPU path mean {s_gpu['mean']:.2f} ms (p99 {s_gpu['p99']:.2f}) = {s_gpu['fps']:.1f} FPS | end to end mean {s_e2e['mean']:.2f} ms | "
-                  f"VRAM {vram:.2f} GB | {verdict}")
+                  f"process VRAM {vram:.2f} GB, of it the ORT session +{ort_gb:.2f} GB | {verdict}")
 
 
 if __name__ == "__main__":

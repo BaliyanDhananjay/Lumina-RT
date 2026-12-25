@@ -1,4 +1,0 @@
-# Point `uv pip ...` at the RT venv (uv only auto-discovers an environment named ".venv").
-# Run uv from the LuminaRT root. Do not use activate; call RT\Scripts\python.exe directly for scripts.
-[pip]
-python = "C:\\Users\\DhananjayBaliyan\\Downloads\\LuminaRT\\RT\\Scripts\\python.exe"

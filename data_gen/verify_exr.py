@@ -21,6 +21,7 @@ import sys
 
 import numpy as np
 
+import Imath  # ships with the OpenEXR wheel
 import OpenEXR
 
 ALBEDO_GUARD = 1e-2   # albedo below this (sky / pure black) falls back to 1.0 before dividing
@@ -74,6 +75,31 @@ def load_exr(path):
     if "Environment" in ch:
         d["env"] = ch["Environment"][..., :3]
     return {k: np.ascontiguousarray(v, dtype=np.float32) for k, v in d.items()}
+
+
+def load_noisy(path):
+    """Only the Combined pass of a LuminaRT EXR -> float32 (H, W, 3), bit-identical to load_exr(path)["noisy"].
+
+    The renders are multi-part files whose first part is ViewLayer.Combined; the classic InputFile API reads just that part and
+    skips decoding the six other passes (~4x faster), which is all the second noise seed and the references need. Falls back to
+    load_exr when the first part holds no Combined RGB.
+    """
+    f = OpenEXR.InputFile(str(path))
+    try:
+        header = f.header()
+        rgb = {}
+        for name in header["channels"]:
+            layer, _, comp = name.rpartition(".")
+            if layer.rsplit(".", 1)[-1] == "Combined" and comp in ("R", "G", "B"):
+                rgb[comp] = name
+        if len(rgb) != 3:
+            return load_exr(path)["noisy"]
+        dw = header["dataWindow"]
+        w, h = dw.max.x - dw.min.x + 1, dw.max.y - dw.min.y + 1
+        raw = f.channels([rgb["R"], rgb["G"], rgb["B"]], Imath.PixelType(Imath.PixelType.FLOAT))
+    finally:
+        f.close()
+    return np.stack([np.frombuffer(c, dtype=np.float32).reshape(h, w) for c in raw], axis=-1)
 
 
 def demodulate(noisy, albedo, eps=EPSILON):

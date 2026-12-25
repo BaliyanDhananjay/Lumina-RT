@@ -1,4 +1,5 @@
-# Use with:  uv pip install -c constraints.txt -r requirements.txt
+# Use with:  RT\Scripts\python.exe -m pip install -c constraints.txt -r requirements.txt
+#      or:   uv pip install --python RT\Scripts\python.exe -c constraints.txt -r requirements.txt
 #
 # onnxruntime-gpu 1.27+ is built for CUDA 13 (needs cublasLt64_13.dll etc.), but PyTorch here is the cu124
 # (CUDA 12.4) build, so the CUDA provider silently falls back to CPU. 1.26.x is the last CUDA 12 release and
