@@ -32,7 +32,7 @@ SRC = Path(__file__).resolve().parent
 ROOT = SRC.parent
 sys.path.insert(0, str(ROOT / "data_gen"))
 sys.path.insert(0, str(SRC))
-from verify_exr import ALBEDO_GUARD, DEPTH_FAR, load_exr  # noqa: E402
+from verify_exr import ALBEDO_GUARD, DEPTH_FAR, load_exr, load_noisy  # noqa: E402
 from warping import blender_vector_to_flow  # noqa: E402
 
 CAM_TO_IMAGE = np.diag([1.0, -1.0, 1.0])  # Blender camera space (+Y up) -> image frame (+Y down)
@@ -127,10 +127,11 @@ class LuminaDataset(Dataset):
         chw = lambda x: torch.from_numpy(np.ascontiguousarray(x.transpose(2, 0, 1)))
         cols = {k: [] for k in ("noisy_a", "noisy_b", "albedo", "guard", "normal", "depth", "flow")}
         for t in range(self.seq_len):
-            a, b = load_exr(d / f"frame_{t:04d}_seedA.exr"), load_exr(d / f"frame_{t:04d}_seedB.exr")
+            a = load_exr(d / f"frame_{t:04d}_seedA.exr")
+            b = load_noisy(d / f"frame_{t:04d}_seedB.exr")  # G-buffers are identical across seeds: only seed B's radiance is read
             albedo = chw(a["albedo"])
             noisy_a, guard = log_demod(chw(a["noisy"]), albedo, self.eps)
-            noisy_b, _ = log_demod(chw(b["noisy"]), albedo, self.eps)  # G-buffers are identical across seeds
+            noisy_b, _ = log_demod(chw(b), albedo, self.eps)
             cols["noisy_a"].append(noisy_a)
             cols["noisy_b"].append(noisy_b)
             cols["albedo"].append(albedo)
@@ -144,7 +145,7 @@ class LuminaDataset(Dataset):
             for t in range(self.seq_len):
                 path = d / f"frame_{t:04d}_ref.exr"
                 valid.append(path.exists())
-                refs.append(chw(load_exr(path)["noisy"]) if valid[-1] else torch.zeros_like(sample["albedo"][0]))
+                refs.append(chw(load_noisy(path)) if valid[-1] else torch.zeros_like(sample["albedo"][0]))
             if not valid[0]:
                 raise FileNotFoundError(f"{d / 'frame_0000_ref.exr'} is missing")
             sample["refs"], sample["ref_valid"] = torch.stack(refs), torch.tensor(valid)

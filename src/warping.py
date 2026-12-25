@@ -33,9 +33,9 @@ def flow_to_grid(flow):
     return torch.stack((gx, gy), dim=-1)
 
 
-def warp(image, flow, padding_mode="border"):
-    """Bilinearly sample image [B, C, H, W] at (x + flow_x, y + flow_y); returns float32."""
-    return F.grid_sample(image.float(), flow_to_grid(flow), mode="bilinear", padding_mode=padding_mode,
+def warp(image, flow, padding_mode="border", grid=None):
+    """Bilinearly sample image [B, C, H, W] at (x + flow_x, y + flow_y); returns float32. `grid`: flow_to_grid(flow), if already built."""
+    return F.grid_sample(image.float(), flow_to_grid(flow) if grid is None else grid, mode="bilinear", padding_mode=padding_mode,
                          align_corners=False)
 
 
@@ -44,9 +44,9 @@ def warp_blender(image, vector, padding_mode="border"):
     return warp(image, blender_vector_to_flow(vector), padding_mode)
 
 
-def in_bounds(flow):
+def in_bounds(flow, grid=None):
     """[B, 1, H, W] float mask, 1 where (x + flow_x, y + flow_y) falls inside the previous frame."""
-    inside = (flow_to_grid(flow).abs() <= 1.0).all(dim=-1)
+    inside = ((flow_to_grid(flow) if grid is None else grid).abs() <= 1.0).all(dim=-1)
     return inside.unsqueeze(1).float()
 
 
@@ -55,17 +55,31 @@ def disocclusion_mask(depth, normal, prev_depth, prev_normal, flow, alpha=ALPHA,
 
     depth: [B, 1, H, W] normalised depth (sky = 1), normal: [B, 3, H, W] unit view-space normals (0 on sky).
     M -> 0 where geometry newly appears (depth jump, normal change) or the history lies outside the frame.
-    Sky meeting sky counts as consistent (nothing to disocclude); sky meeting geometry does not.
+    Where sky meets sky the normal term is 1 (nothing to disocclude) and sky meeting geometry gives 0; the depth term still
+    applies to sky pixels, whose depth difference is 0, so there M = exp(-alpha |shift| / (1 + eps)), slightly below 1.
 
     Depth is measured along the camera axis, so when the camera translates every static surface changes depth by
     about the same amount. `shift` is the per-image median of D_t - D_{t-1}^w over valid geometry; removing it keeps
     static surfaces at M ~ 1 (without it, forward camera motion alone drove the median mask on static geometry to
     ~0.58) while moving objects and disoccluded regions still stand out.
     """
-    depth, normal, prev_depth, prev_normal = (t.float() for t in (depth, normal, prev_depth, prev_normal))
-    d_w = warp(prev_depth, flow)
-    n_w = warp(prev_normal, flow)
-    inside = in_bounds(flow)
+    return reproject(None, depth, normal, prev_depth, prev_normal, flow, alpha, eps)[1]
+
+
+def reproject(history, depth, normal, prev_depth, prev_normal, flow, alpha=ALPHA, eps=EPS):
+    """Warp the previous denoised frame and compute its disocclusion mask -> (history_warped, mask); history may be None.
+
+    One sampling grid and ONE grid_sample for history, previous depth and previous normal together: bilinear sampling treats
+    every channel independently, so this is bit-identical to warping them one by one, but it launches a fraction of the
+    kernels (the runtime engine calls this every frame).
+    """
+    depth, normal = depth.float(), normal.float()
+    grid = flow_to_grid(flow)
+    stack = [prev_depth.float(), prev_normal.float()] if history is None else [history.float(), prev_depth.float(), prev_normal.float()]
+    warped = warp(torch.cat(stack, dim=1), flow, grid=grid)
+    c = 0 if history is None else history.shape[1]
+    d_w, n_w = warped[:, c:c + 1], warped[:, c + 1:]
+    inside = in_bounds(flow, grid)
     sky_t = normal.norm(dim=1, keepdim=True) < 0.5
     sky_w = n_w.norm(dim=1, keepdim=True) < 0.5  # bilinear blending towards sky shrinks the norm
     n_dot = (normal * F.normalize(n_w, dim=1, eps=1e-6)).sum(1, keepdim=True).clamp(min=0.0) ** 2
@@ -73,12 +87,10 @@ def disocclusion_mask(depth, normal, prev_depth, prev_normal, flow, alpha=ALPHA,
 
     diff = depth - d_w
     valid = (~(sky_t | sky_w)) & (inside > 0)
-    shift = torch.stack([diff[b][valid[b]].median() if valid[b].any() else diff.new_zeros(())
-                         for b in range(diff.shape[0])]).view(-1, 1, 1, 1)
+    medians = []
+    for b in range(diff.shape[0]):
+        sel = diff[b][valid[b]]  # boolean indexing syncs once; its size then tells whether there is any valid pixel
+        medians.append(sel.median() if sel.numel() else diff.new_zeros(()))
+    shift = torch.stack(medians).view(-1, 1, 1, 1)
     d_term = torch.exp(-alpha * (diff - shift).abs() / (depth + eps))
-    return inside * d_term * n_term
-
-
-def reproject(history, depth, normal, prev_depth, prev_normal, flow, alpha=ALPHA, eps=EPS):
-    """Warp the previous denoised frame and compute its disocclusion mask -> (history_warped, mask)."""
-    return warp(history, flow), disocclusion_mask(depth, normal, prev_depth, prev_normal, flow, alpha, eps)
+    return (None if history is None else warped[:, :c]), inside * d_term * n_term

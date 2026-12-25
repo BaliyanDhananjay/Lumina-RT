@@ -2,7 +2,8 @@
 
 Per frame, everything outside the ONNX graph runs on PyTorch CUDA tensors; the graph input is bound with IOBinding:
   1. demodulation        noisy_log = log1p(max(C / (A_safe + eps), 0)), A_safe = 1 where albedo < 0.01            dataset.log_demod
-  2. motion warp + mask  history = warp(previous output, flow); mask = disocclusion_mask(depth, normal, previous depth / normal, flow)
+  2. motion warp + mask  history, mask = warping.reproject(previous output, depth, normal, previous depth / normal, flow): one sampling
+                         grid, one grid_sample for history, depth and normal (bit-identical to warp() + disocclusion_mask())
                          Frame 0, after reset_history(), a sequence switch, a seek / skipped frame, or Spatial-Only mode: history =
                          noisy_log and mask = 0, i.e. exactly the t = 0 input the network was trained on (training/validation do
                          the same: train.unroll)
@@ -14,6 +15,9 @@ Per frame, everything outside the ONNX graph runs on PyTorch CUDA tensors; the g
 Input conventions (identical to training, see dataset.py): noisy / ref = linear radiance, albedo = DiffCol + GlossCol, normal = unit
 view-space normal in the image frame (+X right, +Y down, +Z towards the camera; world normals rotated with meta.json's
 camera_world_to_view), depth = clamp(Z, 0, 30) / 30 (sky = 1), flow = pixels to the previous frame (prev_dx, -prev_dy).
+
+Upload: only the five tensors the network needs are copied to the GPU (noisy, albedo, normal, depth, flow; never the reference or the second
+seed), and Sequence keeps its cached frames in pinned (page-locked) memory, so the copies run asynchronously at full PCIe speed.
 
 The default graph is checkpoints/luminart_512_fp16.onnx (512 x 512, +0.55 GB VRAM). A larger graph (e.g. the 720p one, +1.1 GB) can be
 selected with onnx_path=: the 512 x 512 frame is then mirror-tiled up to the graph size and the result cropped back (the tiling only
@@ -41,14 +45,15 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 from dataset import log_demod, remodulate, world_to_image_normal  # noqa: E402  (also puts data_gen on sys.path)
-from verify_exr import DEPTH_FAR, load_exr  # noqa: E402
-from warping import blender_vector_to_flow, disocclusion_mask, warp  # noqa: E402
+from verify_exr import DEPTH_FAR, load_exr, load_noisy  # noqa: E402
+from warping import blender_vector_to_flow, reproject  # noqa: E402
 
 DEFAULT_ONNX = ROOT / "checkpoints" / "luminart_512_fp16.onnx"
 IN_NAME, OUT_NAME = "features", "denoised_log"
 TORCH_DT = {"tensor(float16)": torch.float16, "tensor(float)": torch.float32}
 NP_DT = {"tensor(float16)": np.float16, "tensor(float)": np.float32}
 STAGES = ("upload", "demod", "warp_mask", "pack", "denoise", "remod")
+INPUT_FIELDS = ("noisy", "albedo", "normal", "depth", "flow")  # what the denoiser reads; ref / noisy_b are for evaluation only
 
 
 # --------------------------------------------------------------------------- #
@@ -67,10 +72,17 @@ class Frame:
     ref: torch.Tensor | None = None      # [3, H, W] 512-SPP linear radiance (validation sequences only)
     noisy_b: torch.Tensor | None = None  # the second, independent 1-SPP render (evaluation)
 
-    def to(self, device):
-        move = lambda t: None if t is None else t.to(device)
-        return replace(self, noisy=move(self.noisy), albedo=move(self.albedo), normal=move(self.normal), depth=move(self.depth),
-                       flow=move(self.flow), ref=move(self.ref), noisy_b=move(self.noisy_b))
+    def to(self, device, *, inputs_only=False):
+        """A copy on `device` (asynchronous from pinned memory to a GPU). inputs_only: just the INPUT_FIELDS, ref / noisy_b become None."""
+        async_ok = torch.device(device).type == "cuda"  # a non-blocking copy TO the host could be read before it has landed
+        move = lambda t: None if t is None else t.to(device, non_blocking=async_ok)
+        return replace(self, **{k: move(getattr(self, k)) for k in INPUT_FIELDS},
+                       ref=None if inputs_only else move(self.ref), noisy_b=None if inputs_only else move(self.noisy_b))
+
+    def pin_memory(self):
+        """Page-locked CPU copies (made once, when a frame is cached): uploads then run at full PCIe speed and asynchronously."""
+        pin = lambda t: t if t is None or t.is_cuda or t.is_pinned() else t.pin_memory()
+        return replace(self, **{k: pin(getattr(self, k)) for k in (*INPUT_FIELDS, "ref", "noisy_b")})
 
     def with_seed(self, seed):
         return replace(self, noisy=self.noisy_b) if seed == "B" else self
@@ -89,15 +101,16 @@ def load_frame(seq_dir, meta, t, *, with_ref=True, with_b=False):
                   depth=_chw(np.clip(a["depth"], 0.0, DEPTH_FAR) / DEPTH_FAR), flow=blender_vector_to_flow(_chw(a["vector"])),
                   index=t, seq=seq_dir.name)
     if with_b:
-        frame.noisy_b = _chw(load_exr(seq_dir / f"frame_{t:04d}_seedB.exr")["noisy"])
+        frame.noisy_b = _chw(load_noisy(seq_dir / f"frame_{t:04d}_seedB.exr"))
     ref = seq_dir / f"frame_{t:04d}_ref.exr"
     if with_ref and ref.exists():
-        frame.ref = _chw(load_exr(ref)["noisy"])
+        frame.ref = _chw(load_noisy(ref))
     return frame
 
 
 class Sequence:
-    """The active sequence only: frames are decoded one by one (optionally in a background thread) and cached, ~16 MB per frame."""
+    """The active sequence only: frames are decoded one by one (optionally in a background thread) and cached in pinned memory when CUDA
+    is available, ~15 MB per frame (~18 MB with the second seed)."""
 
     def __init__(self, seq_dir, *, with_ref=True, with_b=False):
         self.dir, self.with_ref, self.with_b = Path(seq_dir), with_ref, with_b
@@ -119,6 +132,8 @@ class Sequence:
             fr = self._frames.get(t)
         if fr is None:
             fr = load_frame(self.dir, self.meta, t, with_ref=self.with_ref, with_b=self.with_b)
+            if torch.cuda.is_available():
+                fr = fr.pin_memory()
             with self._lock:
                 self._frames[t] = fr
         return fr.with_seed(seed)
@@ -156,8 +171,9 @@ def make_session(path, *, nhwc=True):
         ort.preload_dlls(directory=str(Path(torch.__file__).parent / "lib"))  # a no-op once torch is imported
     options = ort.SessionOptions()
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")  # every node on the GPU, or the session fails loudly
     cuda = {"device_id": 0, "cudnn_conv_algo_search": "HEURISTIC", "prefer_nhwc": int(nhwc)}
-    sess = ort.InferenceSession(str(path), options, providers=[("CUDAExecutionProvider", cuda), "CPUExecutionProvider"])
+    sess = ort.InferenceSession(str(path), options, providers=[("CUDAExecutionProvider", cuda)])
     providers = sess.get_providers()
     if "CUDAExecutionProvider" not in providers or providers[0] != "CUDAExecutionProvider":
         raise RuntimeError(f"CUDAExecutionProvider is NOT active (session providers: {providers}); refusing to run on the CPU. torch must be "
@@ -174,7 +190,7 @@ class VramMonitor:
 
     @staticmethod
     def read_gb():
-        ps = (f"(Get-Counter '\\GPU Process Memory(pid_{os.getpid()}*)\\Dedicated Usage').CounterSamples"
+        ps = (f"(Get-Counter '\\GPU Process Memory(pid_{os.getpid()}_*)\\Dedicated Usage').CounterSamples"  # pid_1049_* must not match pid 10492
               " | Measure-Object CookedValue -Sum | Select-Object -ExpandProperty Sum")
         try:
             out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=30,
@@ -221,6 +237,7 @@ class Result:
     frame_index: int
     history_used: bool
     history_reset: str | None  # why the history was not used: "start" | "discontinuity" | "spatial-only" | None
+    inputs: Frame | None = None  # the frame's INPUT_FIELDS on the device, as the engine used them (the viewer reuses them for display)
 
 
 @dataclass
@@ -294,6 +311,11 @@ class DenoiserEngine:
     def graph_size(self):
         return self.h, self.w
 
+    @property
+    def precision(self):
+        """'FP16' or 'FP32': the type of the graph's input / output tensors."""
+        return "FP16" if self._x.dtype == torch.float16 else "FP32"
+
     def _run(self):
         torch.cuda.synchronize()  # everything PyTorch queued (the features) must be finished before ORT's stream reads it
         self.session.run_with_iobinding(self._io)
@@ -312,7 +334,7 @@ class DenoiserEngine:
     @torch.no_grad()
     def denoise(self, frame):
         times = [_now()]
-        f = frame.to(self.device)
+        f = frame.to(self.device, inputs_only=True)
         fh, fw = f.noisy.shape[-2:]
         if (fh > self.h) or (fw > self.w):
             raise ValueError(f"frame {fw}x{fh} is larger than the {self.w}x{self.h} graph {self.path.name}")
@@ -326,9 +348,7 @@ class DenoiserEngine:
             reason = "start"
         use_history = self.temporal and prev is not None
         if use_history:
-            flow = f.flow[None]
-            history = warp(prev.out, flow)
-            mask = disocclusion_mask(f.depth[None], f.normal[None], prev.depth, prev.normal, flow)
+            history, mask = reproject(prev.out, f.depth[None], f.normal[None], prev.depth, prev.normal, f.flow[None])
             reason = None
         else:
             history, mask = noisy, torch.zeros_like(f.depth[None])
@@ -348,7 +368,8 @@ class DenoiserEngine:
             self._prev = _Prev(out=out, depth=f.depth[None], normal=f.normal[None], index=f.index, seq=f.seq)
         ms = {k: (times[i + 1] - times[i]) * 1e3 for i, k in enumerate(STAGES)}
         ms["total"] = (times[-1] - times[0]) * 1e3
-        return Result(linear=linear[0], log=out[0], mask=mask[0], timings=ms, frame_index=f.index, history_used=use_history, history_reset=reason)
+        return Result(linear=linear[0], log=out[0], mask=mask[0], timings=ms, frame_index=f.index, history_used=use_history, history_reset=reason,
+                      inputs=f)
 
     def vram_snapshot(self):
         """{'process_gb', 'peak_process_gb', 'device_used_gb', 'device_total_gb'} (process figures from the VramMonitor, sampled if none yet)."""

@@ -7,6 +7,7 @@ import functools
 import sys
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import numpy as np
@@ -19,7 +20,7 @@ sys.path.insert(0, str(ROOT / "data_gen"))
 from dataset import LuminaDataset, remodulate, transform  # noqa: E402
 from losses import LuminaLoss, edge_weights, radiance_l1, temporal_loss  # noqa: E402
 from model import LuminaRTNet, count_parameters  # noqa: E402
-from verify_exr import DEPTH_FAR, load_exr  # noqa: E402
+from verify_exr import DEPTH_FAR, load_exr, load_noisy  # noqa: E402
 from warping import blender_vector_to_flow, disocclusion_mask, in_bounds, reproject, warp, warp_blender  # noqa: E402
 
 CFG = yaml.safe_load((ROOT / "configs" / "default.yaml").read_text())
@@ -238,6 +239,34 @@ class TestDataset(unittest.TestCase):
         self.assertEqual(tuple(it["flow"].shape), (8, 2, 256, 256))
         self.assertNotIn("ref", it)
         self.assertTrue(all(bool(torch.isfinite(v).all()) for v in it.values() if torch.is_tensor(v)))
+
+    def test_training_items_draw_every_flip_rotation_and_varied_crops(self):
+        """The augmentation must really be random: all 16 flip / rotation combinations and crops anywhere in the frame;
+        validation items are never augmented or cropped."""
+        import dataset as D
+        seen = []
+        record = lambda sample, top=0, left=0, size=None, hflip=False, vflip=False, rot=0: seen.append((top, left, size, hflip, vflip, rot % 4))
+        for split in ("train", "val"):
+            ds = LuminaDataset(split)
+            ds.load = lambda i: {"depth": torch.zeros(8, 1, 512, 512)}   # only the frame size matters here, no EXR decoding
+            with unittest.mock.patch.object(D, "transform", side_effect=record):
+                torch.manual_seed(0)
+                for _ in range(200):
+                    ds[0]
+        train, val = seen[:200], seen[200:]
+        self.assertEqual({(h, v, r) for _, _, _, h, v, r in train}, set(OPS))
+        self.assertEqual({size for _, _, size, *_ in train}, {256})
+        tops, lefts = [t for t, *_ in train], [l for _, l, *_ in train]
+        self.assertTrue(0 <= min(tops) < 32 and 224 < max(tops) <= 256 and 0 <= min(lefts) < 32 and 224 < max(lefts) <= 256)
+        self.assertEqual(set(val), {(0, 0, None, False, False, 0)})
+
+    def test_fast_radiance_reader_is_bit_identical_to_the_full_loader(self):
+        """load_noisy (Combined part only: seed B and the references) must return exactly load_exr's radiance."""
+        d = LuminaDataset("val").dirs[4]
+        for name in ("frame_0000_seedA.exr", "frame_0003_seedB.exr", "frame_0006_ref.exr"):
+            fast, full = load_noisy(d / name), load_exr(d / name)["noisy"]
+            self.assertEqual((fast.dtype, fast.shape), (full.dtype, full.shape))
+            self.assertTrue(np.array_equal(fast, full), name)
 
     def test_albedo_guard_and_remodulation_roundtrip(self):
         s, eps = val_seq(0), CFG["data"]["epsilon"]

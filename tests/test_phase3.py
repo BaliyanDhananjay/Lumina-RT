@@ -314,6 +314,10 @@ class TestRelativeL2(unittest.TestCase):
         self.assertAlmostEqual(grads[0][0], grads[1][0], places=5)
         torch.testing.assert_close(grads[0][1], grads[1][1])
         self.assertTrue(bool(torch.isfinite(grads[0][1]).all()))
+        bright = demod(200.0)                                                          # a prediction ABOVE the clamp keeps its value:
+        loss = symmetric_relative_l2(bright, bright, zero, demod(1e6), albedo, guard, eps, clamp=100.0, eps=0.01)
+        want = 0.5 * ((200.0 - 100.0) ** 2 / (200.0 ** 2 + 0.01) + 200.0 ** 2 / (200.0 ** 2 + 0.01))   # clamping it too would give 0.5
+        self.assertAlmostEqual(float(loss), want, places=3)
 
     def test_larger_eps_stays_unbiased_and_damps_dark_pixel_fireflies(self):
         torch.manual_seed(0)
@@ -382,6 +386,21 @@ class TestNoise2NoisePairing(unittest.TestCase):
         self.assertEqual((float(cross["radiance_l1"]), float(cross["edge_gradient"])), (0.0, 0.0))     # both terms pair across the seeds
         self.assertGreater(float(own["radiance_l1"]), 0.2)
         self.assertGreater(float(own["edge_gradient"]), 0.0)
+
+    def test_the_shipped_recipe_pairs_relative_l2_across_the_seeds_and_temporal_within_each_run(self):
+        """v2_locked's main term is relative-L2 (weight 1.0): it must score each run against the OTHER seed too. The temporal term
+        compares each run with its OWN previous prediction."""
+        torch.manual_seed(0)
+        a, b = torch.rand(1, 3, 12, 12), torch.rand(1, 3, 12, 12)
+        normal, depth, ones = torch.zeros(1, 3, 12, 12), torch.full((1, 1, 12, 12), 0.3), torch.ones(1, 1, 12, 12)
+        remod = (torch.full((1, 3, 12, 12), 0.5), torch.zeros(1, 3, 12, 12), CFG["data"]["epsilon"])
+        crit = LuminaLoss.from_config({**CFG["training"], **CFG["finetune"]["v2_locked"]})
+        self.assertTrue(crit.uses_remod and crit.weights["radiance_rel_l2"] == 1.0)
+        cross = crit(b, a, a, b, normal, depth, temporal=(b, a, ones), remod=remod)   # run A predicts frame B, run B frame A
+        own = crit(a, b, a, b, normal, depth, temporal=(b, a, ones), remod=remod)     # each run reproduces its own noise
+        self.assertEqual((float(cross["radiance_rel_l2"]), float(cross["temporal"])), (0.0, 0.0))
+        self.assertGreater(float(own["radiance_rel_l2"]), 0.05)
+        self.assertGreater(float(own["temporal"]), 0.1)                               # (b, a) is not (a, b)'s own history
 
     def test_unroll_hands_the_loss_the_two_streams_in_order(self):
         calls = []
@@ -490,6 +509,21 @@ class TestGradientAccumulation(unittest.TestCase):
         self.assertAlmostEqual(gnorm / before, 1.0, places=4)
         self.assertLessEqual(after, 1.0 + 1e-4)
 
+    def test_optimizer_step_unscales_before_it_clips(self):
+        """fp16 training: the norm must be measured and clipped on the TRUE gradient, i.e. after GradScaler.unscale_."""
+        torch.manual_seed(0)
+        model = torch.nn.Linear(4, 3)
+        opt = torch.optim.SGD(model.parameters(), lr=0.0)                     # lr 0: only the gradients are inspected
+        scaler = torch.amp.GradScaler("cpu", init_scale=1024.0)                # an ENABLED scaler: gradients arrive 1024x too large
+        loss = model(torch.randn(8, 4) * 50).square().mean()
+        true_norm = float(torch.sqrt(sum(g.square().sum() for g in torch.autograd.grad(loss, list(model.parameters()), retain_graph=True))))
+        scaler.scale(loss).backward()
+        gnorm = T.optimizer_step(model, opt, scaler, 1.0)
+        after = float(torch.sqrt(sum(p.grad.square().sum() for p in model.parameters())))
+        self.assertGreater(true_norm, 10.0)
+        self.assertAlmostEqual(gnorm / true_norm, 1.0, places=4)              # clipping first would report 1024x the norm ...
+        self.assertAlmostEqual(after, 1.0, places=3)                          # ... and leave the true gradient at 1/1024 of the clip
+
 
 # --------------------------------------------------------------------------- #
 class TestProfiles(unittest.TestCase):
@@ -525,9 +559,23 @@ class TestProfiles(unittest.TestCase):
     def test_bad_arguments_are_rejected(self):
         for argv in (["--profile", "nosuch"], ["--tag", "v2", "--loss-weight", "bogus=1"], ["--tag", "v2", "--loss-weight", "edge_smooth"],
                      ["--accum-steps", "0"], ["--finetune-from", "x.pt"], ["--tag", "bad tag"],
-                     ["--tag", "v2", "--finetune-from", "x.pt", "--resume"]):
+                     ["--tag", "v2", "--finetune-from", "x.pt", "--resume"],
+                     ["--loss-weight", "temporal=abc"], ["--loss-weight", "temporal=nan"], ["--loss-weight", "temporal=-1"],
+                     ["--tbptt", "0"], ["--epochs", "0"], ["--batch-size", "0"], ["--workers", "-1"],
+                     ["--profile", "v2"]):                                     # a profile with init_from fine-tunes: it needs a --tag
             with self.subTest(argv=argv), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 T.parse_args(argv)
+
+    def test_a_profile_must_list_every_base_loss_term(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = yaml.safe_load((ROOT / "configs" / "default.yaml").read_text())
+            cfg["finetune"]["partial"] = {"loss_weights": {"radiance_l1": 1.0}}   # replaces the whole dict: edge / temporal would vanish
+            path = Path(d) / "cfg.yaml"
+            path.write_text(yaml.safe_dump(cfg))
+            err = io.StringIO()
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(err):
+                T.parse_args(["--config", str(path), "--tag", "partial"])
+            self.assertIn("edge_gradient", err.getvalue())
 
 
 # --------------------------------------------------------------------------- #
@@ -562,6 +610,49 @@ class TestValidation(unittest.TestCase):
         for t in range(1, 8):
             self.assertGreater(v["full"]["psnr_frame"][t], v["noisy"]["psnr_frame"][t] + 0.2, f"frame {t}")
         self.assertLess(v["full"]["flicker"], v["noisy"]["flicker"])
+
+
+# --------------------------------------------------------------------------- #
+class TestValidationMetricValues(unittest.TestCase):
+    """Exact bias / flicker values on a synthetic 3-frame clip whose answers are known (the README's headline metrics)."""
+
+    class _Set:
+        seq_len, dirs = 3, [Path("stub_0000")]
+
+        def __len__(self):
+            return 1
+
+    def test_bias_and_flicker_on_a_known_clip(self):
+        eps, h = CFG["data"]["epsilon"], 16
+        logs = (0.2, 0.7, 0.2)                                                  # static geometry, the noisy log value jumps at t = 1
+        noisy = torch.stack([torch.full((3, h, h), v) for v in logs])[None]     # [1, T, 3, H, W]
+        albedo, guard = torch.ones(1, 3, 3, h, h), torch.zeros(1, 3, 3, h, h)
+        normal = torch.zeros(1, 3, 3, h, h)
+        normal[:, :, 2] = 1.0
+        ref = remodulate(torch.full((3, h, h), 0.2), albedo[0, 0], guard[0, 0], eps)   # every frame's reference = the 0.2 frame
+        batch = {"noisy_a": noisy, "noisy_b": noisy.clone(), "albedo": albedo, "guard": guard, "normal": normal,
+                 "depth": torch.full((1, 3, 1, h, h), 0.4), "flow": torch.zeros(1, 3, 2, h, h),
+                 "refs": ref.expand(1, 3, 3, h, h).clone(), "ref_valid": torch.ones(1, 3, dtype=torch.bool)}
+        loader = type("Loader", (), {"dataset": self._Set(), "__iter__": lambda s: iter([batch])})()
+        model = LuminaRTNet.from_config(CFG["model"])                           # untrained: out = M * history + (1 - M) * noisy
+        metrics, _ = T.validate(model, LuminaLoss.from_config(CFG["training"]), loader, torch.device("cpu"), eps, 4, False)
+        v = metrics["variants"]
+        exposure = T.exposure_from_reference(ref[None])
+        shown = lambda x: float(T.display(remodulate(torch.full((1, 3, h, h), x), albedo[:, 0], guard[:, 0], eps), exposure).mean())
+        jump = shown(0.7) - shown(0.2)
+        self.assertGreater(jump, 0.05)
+        self.assertAlmostEqual(v["noisy"]["bias"], jump / 3, places=5)         # brighter than the reference: positive, 1 of 3 frames
+        self.assertAlmostEqual(v["spatial"]["bias"], jump / 3, places=5)       # untrained spatial-only = the noisy input
+        self.assertAlmostEqual(v["full"]["bias"], 0.0, places=6)               # mask 1: the history (0.2) replaces the jump
+        self.assertAlmostEqual(v["noisy"]["flicker"], 0.5, places=4)           # |0.7 - 0.2| at t = 1 and t = 2, mean over T - 1 frames
+        self.assertAlmostEqual(v["spatial"]["flicker"], 0.5, places=4)
+        self.assertAlmostEqual(v["full"]["flicker"], 0.0, places=6)
+
+    def test_a_nan_metric_is_not_skipped_but_frames_without_a_reference_are(self):
+        x = torch.tensor([[20.0, float("nan")], [30.0, 99.0]], dtype=torch.float64)
+        self.assertTrue(np.isnan(T._ref_mean(x, torch.tensor([[True, True], [True, False]]))))   # a scored NaN frame poisons the mean
+        self.assertEqual(T._ref_mean(x, torch.tensor([[True, False], [True, False]])), 25.0)     # unscored frames are left out
+        self.assertTrue(np.isnan(T._ref_mean(x, torch.zeros(2, 2, dtype=torch.bool))))          # nothing scored: NaN, not 0
 
 
 # --------------------------------------------------------------------------- #
@@ -667,11 +758,24 @@ class TestTrainCommandLine(unittest.TestCase):
             self.assertIn("2-epoch cosine schedule", wrong.stdout + wrong.stderr)
             self.assertEqual(torch.load(tmp / "ckpt" / "last.pt", map_location="cpu", weights_only=True)["epoch"], 1)
 
+            other = self.run_train(tmp, "--resume", str(tmp / "ckpt" / "last.pt"), "--tag", "other")   # another run's checkpoint
+            self.assertNotEqual(other.returncode, 0)
+            self.assertIn("belongs to the untagged base run", other.stdout + other.stderr)
+            self.assertFalse((tmp / "ckpt" / "last_other.pt").exists())
+
+            # best.pt is written before last.pt: a crash between the two leaves best.pt with the newer record, which a resumed run
+            # must respect (here: a record no epoch can beat, so best.pt must stay byte-identical)
+            best_state = torch.load(tmp / "ckpt" / "best.pt", map_location="cpu", weights_only=True)
+            T.save_checkpoint(tmp / "ckpt" / "best.pt", {**best_state, "best_psnr": 99.0})
+            best_bytes = (tmp / "ckpt" / "best.pt").read_bytes()
+
             second = self.run_train(tmp, "--resume")
             self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
             self.assertIn("resumed", second.stdout)
+            self.assertIn("best val PSNR 99.00 dB", second.stdout)
+            self.assertEqual((tmp / "ckpt" / "best.pt").read_bytes(), best_bytes)
             state2 = torch.load(tmp / "ckpt" / "last.pt", map_location="cpu", weights_only=True)
-            self.assertEqual(state2["epoch"], 2)
+            self.assertEqual((state2["epoch"], state2["best_psnr"]), (2, 99.0))
             self.assertEqual(state2["scheduler"]["last_epoch"], 2)
             self.assertTrue((tmp / "runs" / "val_grids" / "epoch_002.png").exists())
             lines = second.stdout.strip().splitlines()
@@ -724,6 +828,18 @@ class TestTrainCommandLine(unittest.TestCase):
             self.assertEqual([e.step for e in ea.Scalars("train/loss_scale")], [1, 2])        # ... one scale per optimizer step, same x axis
             self.assertTrue({e.step for e in ea.Scalars("train/grad_norm")} <= {1, 2})        # (a skipped fp16 step logs no norm)
             self.assertEqual((sha(src), sha(best)), before, "the source run's checkpoints must stay byte-identical")
+
+    def test_a_fresh_run_never_overwrites_an_existing_best_checkpoint(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            best = tmp / "ckpt" / "best_x.pt"                                  # e.g. last_x.pt deleted, best_x.pt kept
+            T.save_checkpoint(best, {"epoch": 3, "best_psnr": 30.0})
+            before = best.read_bytes()
+            run = self.run_train(tmp, "--tag", "x")
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("--overwrite", run.stdout + run.stderr)
+            self.assertEqual(best.read_bytes(), before)
+            self.assertEqual([p.name for p in (tmp / "ckpt").iterdir()], ["best_x.pt"])
 
 
 if __name__ == "__main__":

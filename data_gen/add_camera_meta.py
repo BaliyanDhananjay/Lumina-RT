@@ -5,7 +5,7 @@ Every scene is rebuilt deterministically from its seed with generate_scenes.buil
 meta.json, so a matrix can never be attached to the wrong scene. Writes are atomic and the pass is idempotent.
 
 Usage:
-    blender --background --python data_gen/add_camera_meta.py -- --dataset dataset [--limit N]
+    blender --background --factory-startup --python-exit-code 1 --python data_gen/add_camera_meta.py -- --dataset dataset [--limit N]
 """
 import argparse
 import json

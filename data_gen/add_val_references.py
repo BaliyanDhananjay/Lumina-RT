@@ -11,7 +11,7 @@ frame (as for frame 0); for t >= 1 it differs from the 1-SPP seeds 2t and 2t + 1
 with the noisy frame it scores.
 
 Usage:
-    blender --background --python data_gen/add_val_references.py -- --dataset dataset [--spp 512] [--limit N]
+    blender --background --factory-startup --python-exit-code 1 --python data_gen/add_val_references.py -- --dataset dataset [--spp 512] [--limit N]
 """
 import argparse
 import json
