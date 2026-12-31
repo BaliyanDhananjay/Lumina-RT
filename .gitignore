@@ -6,7 +6,7 @@ __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
 
-# generated data (EXR sequences are ~15 GB)
+# generated data (the EXR dataset is ~31 GB)
 dataset/
 dataset_test/
 *.exr
@@ -29,3 +29,6 @@ lightning_logs/
 Thumbs.db
 .vscode/
 .idea/
+
+# machine-specific tool config (uv.toml points uv at this machine's RT venv)
+uv.toml

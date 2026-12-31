@@ -1,16 +1,17 @@
 """LuminaRT multi-pass EXR sequence renderer (Blender Cycles, headless GPU).
 
 For every frame of a procedurally generated sequence renders the SAME viewpoint twice at
-1 SPP with two independent seeds (Noise2Noise pair) and stores a multilayer OpenEXR with
-Combined / DiffCol / GlossCol / Normal / Depth(Z) / Vector / Env passes:
+1 SPP with two independent seeds (Noise2Noise pair) and stores a multi-part OpenEXR (ZIP, 32-bit float) with the
+parts ViewLayer.Combined / Depth / Normal / Vector / Diffuse Color / Glossy Color / Environment
+(meta.json lists them by their short pass names Combined, DiffCol, GlossCol, Normal, Depth, Vector, Env):
 
     <out>/frame_0000_seedA.exr, frame_0000_seedB.exr, ... , meta.json
 
 Seeds follow the blueprint: seedA = frame*2, seedB = frame*2 + 1 (frame index starting at 0).
 
 Usage:
-    blender --background --python data_gen/render_sequence.py -- --seed 0 --out dataset/seq_0000
-    blender --background --python data_gen/render_sequence.py -- --seed 0 --out dataset_test --frames 1   # 1-frame test
+    blender --background --factory-startup --python-exit-code 1 --python data_gen/render_sequence.py -- --seed 0 --out dataset/seq_0000
+    blender --background --factory-startup --python-exit-code 1 --python data_gen/render_sequence.py -- --seed 0 --out dataset_test --frames 1   # 1-frame test
     ... --reference-spp 512   # additionally renders frame_0000_ref.exr (validation sequences)
 """
 import argparse
@@ -39,8 +40,12 @@ def parse_args():
     return ap.parse_args(argv)
 
 
-def enable_gpu():
-    """Enable OPTIX (fallback CUDA) and switch on every device that Cycles reports."""
+PASSES = ["Combined", "DiffCol", "GlossCol", "Normal", "Depth", "Vector", "Env"]  # meta.json names of the EXR parts
+VECTOR_CONVENTION = "Blender: (prev_dx, prev_dy, next_dx, next_dy) pixels, y bottom-up"
+
+
+def enable_gpu(allow_cpu=True):
+    """Enable OPTIX (fallback CUDA) and switch on every device that Cycles reports; no device: CPU, or RuntimeError if not allow_cpu."""
     prefs = bpy.context.preferences.addons["cycles"].preferences
     chosen = None
     for dev_type in ("OPTIX", "CUDA"):
@@ -55,6 +60,8 @@ def enable_gpu():
             chosen = dev_type
             break
     if chosen is None:
+        if not allow_cpu:
+            raise RuntimeError("no OPTIX / CUDA device found for Cycles")
         print("[render] WARNING: no OPTIX/CUDA device found, falling back to CPU")
         bpy.context.scene.cycles.device = "CPU"
         return None
@@ -80,18 +87,27 @@ def configure_render(resolution):
     scene.render.resolution_x = scene.render.resolution_y = resolution
     scene.render.resolution_percentage = 100
     scene.render.film_transparent = False
+    configure_exr_output(scene)
+    enable_passes(bpy.context.view_layer)
 
+
+def configure_exr_output(scene):
+    """32-bit ZIP multilayer OpenEXR, one file per render, written by Blender straight from the render result."""
     img = scene.render.image_settings
     if hasattr(img, "media_type"):  # Blender 5.x: multilayer is selected through media_type first
         img.media_type = "MULTI_LAYER_IMAGE"
     img.file_format = "OPEN_EXR_MULTILAYER"
-    assert img.file_format == "OPEN_EXR_MULTILAYER", img.file_format
+    if img.file_format != "OPEN_EXR_MULTILAYER":
+        raise RuntimeError(f"could not select the multilayer EXR format (file_format = {img.file_format})")
     print(f"[render] EXR file_format = {img.file_format}")
     img.color_depth = "32"
     img.exr_codec = "ZIP"
     scene.render.use_file_extension = True
 
-    vl = bpy.context.view_layer
+
+def enable_passes(vl):
+    """The seven passes of the EXR contract (data_gen/verify_exr.load_exr, runtime/denoiser_engine.py) on one view layer; Cycles
+    denoising and its denoising passes off."""
     vl.use_pass_combined = True
     vl.use_pass_diffuse_color = True
     vl.use_pass_glossy_color = True
@@ -130,6 +146,8 @@ def render_to(final_path, seed, samples):
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):  # Blender's stdout is block-buffered when redirected: keep log lines in order
+        sys.stdout.reconfigure(line_buffering=True)
     args = parse_args()
     args.out = os.path.abspath(args.out)  # Blender resolves relative filepaths unpredictably; always pass absolute
     if args.save_blend:
@@ -154,11 +172,11 @@ def main():
             render_to(out + "_ref.exr", 0, args.reference_spp)
     scene.cycles.samples = 1
 
-    meta.update({"frames_rendered": n, "reference_spp": args.reference_spp,
-                 "passes": ["Combined", "DiffCol", "GlossCol", "Normal", "Depth", "Vector", "Env"],
-                 "vector_convention": "Blender: (prev_dx, prev_dy, next_dx, next_dy) pixels, y bottom-up"})
-    with open(os.path.join(args.out, "meta.json"), "w") as f:
+    meta.update({"frames_rendered": n, "reference_spp": args.reference_spp, "passes": PASSES, "vector_convention": VECTOR_CONVENTION})
+    path = os.path.join(args.out, "meta.json")  # written last and atomically: its presence marks a finished sequence
+    with open(path + ".tmp", "w") as f:
         json.dump(meta, f, indent=2)
+    os.replace(path + ".tmp", path)
     print("[render] done", args.out)
 
 

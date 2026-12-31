@@ -10,7 +10,8 @@ Design
     heat map, G-buffer views), and only the finished 8-bit RGBA frame (1 MB at 512x512) is copied to a ModernGL texture that ImGui shows.
   * The display transform is train.py's own (exposure of the 512-SPP reference -> ACES filmic -> sRGB), so the viewer's images and its live
     PSNR / SSIM are the numbers of the training-time validation.
-  * Only the ACTIVE sequence is decoded and cached (~16 MB per frame, loaded by a background thread); other sequences stay on disk.
+  * Only the ACTIVE sequence is decoded and cached (~15 MB of pinned memory per frame, loaded by a background thread); other sequences
+    stay on disk. Each frame is uploaded once: the renderer reuses the engine's device-side inputs and adds only the 512-SPP reference.
   * Recurrent history: sequential playback feeds each frame the previous output. Frame 0, a seek, a sequence switch and the Temporal toggle
     call engine.reset_history(); after a seek the earlier frames are replayed silently from a clean state, so every frame always shows
     exactly what sequential playback would have produced.
@@ -83,17 +84,18 @@ def to_rgba8(img):
 
 
 class Renderer:
-    """(frame, denoiser result) -> every displayable image, the composite for the chosen view, and the live PSNR / SSIM."""
+    """(denoiser result, 512-SPP reference) -> every displayable image, the composite for the chosen view, and the live PSNR / SSIM.
+    The frame's inputs come from result.inputs (already on the device); `ref` is the [3, H, W] reference on the device, or None."""
 
     def __init__(self, device):
         self.device = torch.device(device)
 
     @torch.no_grad()
-    def prepare(self, frame, result, ev=0.0):
+    def prepare(self, result, ref=None, ev=0.0):
         """{name: float [3, H, W] in [0, 1]}; display exposure = that of the 512-SPP reference (the denoiser output if there is none) * 2**ev."""
-        fr = frame.to(self.device)
+        fr = result.inputs
         den = result.linear[None]
-        ref = fr.ref[None] if fr.ref is not None else None
+        ref = ref[None] if ref is not None else None
         exposure = exposure_from_reference(ref if ref is not None else den) * (2.0 ** ev)
         out = {"1-SPP Noisy": display(fr.noisy[None], exposure)[0], "LuminaRT Denoised": display(den, exposure)[0]}
         grey = torch.full_like(out["1-SPP Noisy"], 0.12)  # placeholder where there is no reference (train sequences)
@@ -107,16 +109,15 @@ class Renderer:
         return out
 
     @torch.no_grad()
-    def metrics(self, frame, result):
+    def metrics(self, result, ref=None):
         """{'noisy': (psnr, ssim), 'denoised': (psnr, ssim)} against the 512-SPP reference, training-time display transform; None without one."""
-        fr = frame.to(self.device)
-        if fr.ref is None:
+        if ref is None:
             return None
-        ref = fr.ref[None]
+        ref = ref[None]
         exposure = exposure_from_reference(ref)
         ref_d = display(ref, exposure)
         score = lambda lin: (float(psnr(display(lin, exposure), ref_d)[0]), float(ssim(display(lin, exposure), ref_d)[0]))
-        return {"noisy": score(fr.noisy[None]), "denoised": score(result.linear[None])}
+        return {"noisy": score(result.inputs.noisy[None]), "denoised": score(result.linear[None])}
 
     def compose(self, sources, mode, left, right, pos):
         """Float [3, H, W] of the chosen view mode ('Split Compare' wipes `left` | `right` at `pos`)."""
@@ -142,7 +143,7 @@ class ViewerApp:
         self.view_mode, self.left_src, self.right_src, self.wipe_pos = 0, 0, 1, 0.5
         self.temporal, self.ev = True, 0.0
         self.seq, self.seq_idx, self.t = None, -1, 0
-        self.frame = self.result = self.metrics = self.sources = self.rgba = None
+        self.frame = self.result = self.ref = self.metrics = self.sources = self.rgba = None
         self.dirty, self.tex_dirty, self.last_done = True, False, None  # last_done = (sequence name, frame index, temporal) of the engine's history
         self.last_tick = time.perf_counter()
         self.ctx = self.tex = None
@@ -208,8 +209,9 @@ class ViewerApp:
         frame = self.seq.frame(t)
         result = eng.denoise(frame)
         self.frame, self.result, self.last_done = frame, result, (name, t, self.temporal)
-        self.metrics = self.renderer.metrics(frame, result)
-        self.sources = self.renderer.prepare(frame, result, self.ev)
+        self.ref = None if frame.ref is None else frame.ref.to(eng.device, non_blocking=True)  # the one extra upload per shown frame
+        self.metrics = self.renderer.metrics(result, self.ref)
+        self.sources = self.renderer.prepare(result, self.ref, self.ev)
         self.counters["denoised"] += 1
         self.dirty, self.tex_dirty, self.status = False, True, ""
         self.shown.add((name, t))
@@ -217,7 +219,7 @@ class ViewerApp:
     def recompose(self):
         if self.frame is None:
             return
-        self.sources = self.sources if self.sources is not None else self.renderer.prepare(self.frame, self.result, self.ev)
+        self.sources = self.sources if self.sources is not None else self.renderer.prepare(self.result, self.ref, self.ev)
         img = self.renderer.compose(self.sources, VIEW_MODES[self.view_mode], SPLIT_SOURCES[self.left_src], SPLIT_SOURCES[self.right_src], self.wipe_pos)
         self.rgba = to_rgba8(img)
         self.tex_dirty = True
@@ -225,7 +227,7 @@ class ViewerApp:
 
     def refresh_exposure(self):
         if self.frame is not None:
-            self.sources = self.renderer.prepare(self.frame, self.result, self.ev)
+            self.sources = self.renderer.prepare(self.result, self.ref, self.ev)
             self.recompose()
 
     # ---- OpenGL ---------------------------------------------------------------------------------------------------
@@ -353,7 +355,7 @@ class ViewerApp:
         e, r = self.engine, self.result
         h, w = (self.rgba.shape[:2] if self.rgba is not None else (0, 0))
         imgui.text(f"Resolution   {w}x{h}   (graph {e.w}x{e.h})")
-        imgui.text(f"Provider     {e.providers[0]}  FP16")
+        imgui.text(f"Provider     {e.providers[0]}  {e.precision}")
         imgui.text_disabled(f"OpenGL (UI)  {getattr(self, 'gl_renderer', '?')[:30]}")
         if r is not None:
             tm = r.timings
@@ -451,7 +453,8 @@ class ViewerApp:
             if self.phase_frame == 2:
                 self.playing = False
                 self.select_sequence((self.seq_idx + 1) % len(self.sequences))
-            elif self.phase_frame > 4 and self.seq.ready(0) and self.result is not None and self.result.frame_index == 0 and self.last_done[0] == self.seq.name:
+            elif (self.phase_frame > 4 and self.seq.ready(0) and self.result is not None and self.result.frame_index == 0
+                  and self.last_done is not None and self.last_done[0] == self.seq.name):  # frame 0 can finish loading after this UI frame's update()
                 self.expect(not self.result.history_used and self.result.history_reset == "start", "sequence switch kept the old history")
                 self.next_phase(4)
         elif self.phase == 4:  # settle on the showcase layout for the screenshot

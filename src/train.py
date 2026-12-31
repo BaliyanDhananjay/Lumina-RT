@@ -10,12 +10,15 @@ Run from the project root (every option: --help):
                                                           # 15-epoch unbiased fine-tune (config: finetune.unbiased); writes
                                                           # checkpoints\\best_unbiased.pt, last_unbiased.pt, runs\\luminart_unbiased\\
                                                           # and never touches best.pt / last.pt
-    RT\\Scripts\\python.exe src\\train.py --tag v2 --finetune-from checkpoints\\best_unbiased.pt
-                                                          # 20-epoch v2 refinement (config: finetune.v2): relative-L2 with a higher
-                                                          # floor, gradient accumulation (effective batch 16), edge-aware smoothness
-                                                          # prior; writes best_v2.pt / last_v2.pt / runs\\luminart_v2\\
-    (--profile NAME applies a finetune.NAME profile to a run with another --tag, e.g. --tag v2_check --profile v2 --epochs 1)
+    RT\\Scripts\\python.exe src\\train.py --tag v2_locked  # the shipped v2 recipe (config: finetune.v2_locked, starts from
+                                                          # best_unbiased.pt): relative-L2 with a higher floor, gradient
+                                                          # accumulation (effective batch 16), edge-aware smoothness prior;
+                                                          # writes best_v2_locked.pt / last_v2_locked.pt / runs\\luminart_v2_locked\\
+    (--profile NAME applies a finetune.NAME profile to a run with another --tag, e.g. --tag v2_check --profile v2_locked --epochs 1)
     tensorboard --logdir runs
+
+A run never writes over another run's files: a fresh run refuses to start while its best / last checkpoint exists
+(--overwrite to start over), and --resume refuses a checkpoint whose tag or training recipe differs from the command line.
 
 Training step (B sequences x 8 frames; the seedA and seedB sequences are stacked on the batch axis, 2B samples):
   * frame 0 starts the recurrence with history = its own demodulated noisy frame and mask 0; every later frame gets the
@@ -25,7 +28,8 @@ Training step (B sequences x 8 frames; the seedA and seedB sequences are stacked
   * loss = losses.LuminaLoss: cross-seed log-L1 (seedA -> seedB and seedB -> seedA) + edge-aware gradient + masked
     temporal (+ the relative-L2 term on re-modulated linear radiance in the unbiased fine-tune: log-L1 alone converges to the
     median of the skewed 1-SPP samples, i.e. too dark). Radiance / edge terms are averaged over the T frames, the temporal
-    term over the T - 1 frames that have a predecessor;
+    term over the T - 1 frames that have a predecessor. The warped history is not detached inside a chunk, so the temporal
+    term also pulls the previous frame's prediction towards the current one (except across a chunk boundary);
   * fp16 autocast + GradScaler, global gradient-norm clipping (default 1.0), AdamW, cosine annealing over `epochs`.
 
 Validation (every epoch: the 20 full-resolution validation sequences, both seeds, every frame that has a 512-SPP
@@ -280,8 +284,11 @@ def to_device(batch, device):
     return {k: v.to(device, non_blocking=True) for k, v in batch.items() if torch.is_tensor(v)}
 
 
-def _nanmean(x):
-    return float(torch.nanmean(x)) if bool(torch.isfinite(x).any()) else float("nan")
+def _ref_mean(x, has_ref):
+    """Mean over the frames that have a 512-SPP reference (NaN if there are none). A NaN / Inf metric of a scored frame is
+    NOT skipped: a diverging model must show up as NaN, not as the mean of its surviving frames."""
+    x = x[has_ref]
+    return float(x.mean()) if x.numel() else float("nan")
 
 
 @torch.no_grad()
@@ -296,6 +303,7 @@ def validate(model, criterion, loader, device, eps, tbptt, amp, grid_scenes=(), 
     n_seq, frames = len(dataset), dataset.seq_len
     shape = (len(VARIANTS), n_seq, 2, frames)
     psnr_, ssim_, bias_ = (torch.full(shape, float("nan"), dtype=torch.float64) for _ in range(3))
+    has_ref = torch.zeros(shape[1:], dtype=torch.bool)  # [sequence, seed, frame]: frames that are scored
     flicker = torch.zeros(len(VARIANTS), dtype=torch.float64)
     losses = dict.fromkeys(LOSS_KEYS, 0.0)
     rows, seen = [], 0
@@ -314,6 +322,7 @@ def validate(model, criterion, loader, device, eps, tbptt, amp, grid_scenes=(), 
             exposure = exposure_from_reference(ref)
             ref_d = display(ref, exposure)
             valid = batch["ref_valid"][:, t].cpu()
+            has_ref[seen:seen + size, :, t] = valid[:, None]
             shown = {}
             for v, seq in enumerate((noisy, spatial, full)):
                 for s, pred in enumerate(seq[t].chunk(2)):
@@ -334,10 +343,10 @@ def validate(model, criterion, loader, device, eps, tbptt, amp, grid_scenes=(), 
                     flicker[v] += float((m2 * (seq[t] - warp(seq[t - 1], f2)).abs()).mean()) * size / (frames - 1)
         seen += size
     metrics = {"loss": {k: v / n_seq for k, v in losses.items()},
-               "variants": {name: {"psnr": _nanmean(psnr_[v]), "ssim": _nanmean(ssim_[v]), "bias": _nanmean(bias_[v]),
-                                   "flicker": float(flicker[v]) / n_seq,
-                                   "psnr_frame": [_nanmean(psnr_[v, :, :, t]) for t in range(frames)],
-                                   "ssim_frame": [_nanmean(ssim_[v, :, :, t]) for t in range(frames)]}
+               "variants": {name: {"psnr": _ref_mean(psnr_[v], has_ref), "ssim": _ref_mean(ssim_[v], has_ref),
+                                   "bias": _ref_mean(bias_[v], has_ref), "flicker": float(flicker[v]) / n_seq,
+                                   "psnr_frame": [_ref_mean(psnr_[v, :, :, t], has_ref[:, :, t]) for t in range(frames)],
+                                   "ssim_frame": [_ref_mean(ssim_[v, :, :, t], has_ref[:, :, t]) for t in range(frames)]}
                             for v, name in enumerate(VARIANTS)}}
     return metrics, sorted(rows, key=lambda r: r["key"])
 
@@ -374,18 +383,53 @@ def log_validation(writer, metrics, epoch):
 # --------------------------------------------------------------------------- #
 # checkpoints
 # --------------------------------------------------------------------------- #
-def save_checkpoint(path, state):
-    """Atomic: a pause / crash during the write can never leave a truncated checkpoint behind."""
+RECIPE_ARGS = ("tag", "batch_size", "accum_steps", "tbptt", "grad_clip", "lr", "weight_decay")  # must match on --resume
+
+
+def save_checkpoint(path, state, retries=5):
+    """Atomic and durable: written to <name>.tmp, flushed to disk, then renamed over `path`, so a crash or power loss during
+    the write can never leave a truncated checkpoint behind. The rename is retried briefly: on Windows a virus scanner or
+    indexer can hold the target open for a moment."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    torch.save(state, tmp)
-    os.replace(tmp, path)
+    with open(tmp, "wb") as f:
+        torch.save(state, f)
+        f.flush()
+        os.fsync(f.fileno())
+    for attempt in range(retries):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == retries - 1:
+                raise
+            time.sleep(0.5 * (attempt + 1))
 
 
-def load_checkpoint(path, model, optimizer=None, scheduler=None, scaler=None):
-    """Restore model (+ optimizer / scheduler / scaler / RNG when given); returns the checkpoint dict."""
-    state = torch.load(path, map_location="cpu", weights_only=True)
+def recipe_mismatches(state, args, criterion):
+    """How the run stored in a last*.pt differs from this invocation: its tag (= output files) and its training recipe.
+    Older checkpoints lack some fields; those are not compared (accum_steps None = before accumulation existed = 1)."""
+    stored, out = state.get("args", {}), []
+    for key in RECIPE_ARGS:
+        if key not in stored:
+            continue
+        old, new = stored[key], getattr(args, key)
+        if key == "accum_steps":
+            old = old or 1
+        if old != new:
+            out.append(f"{key} {old!r} (now {new!r})")
+    if "loss_weights" in state and state["loss_weights"] != criterion.weights:
+        out.append(f"loss weights {state['loss_weights']} (now {criterion.weights})")
+    now_cfg = {"target_clamp": criterion.target_clamp, "rel_l2_eps": criterion.rel_l2_eps, "smooth_sigma": criterion.smooth_sigma}
+    if "loss_cfg" in state and state["loss_cfg"] != now_cfg:
+        out.append(f"loss settings {state['loss_cfg']} (now {now_cfg})")
+    return out
+
+
+def load_checkpoint(path, model, optimizer=None, scheduler=None, scaler=None, state=None):
+    """Restore model (+ optimizer / scheduler / scaler / RNG when given); returns the checkpoint dict (`state` = already loaded)."""
+    state = torch.load(path, map_location="cpu", weights_only=True) if state is None else state
     model.load_state_dict(state["model"])
     for obj, key in ((optimizer, "optimizer"), (scheduler, "scheduler"), (scaler, "scaler")):
         if obj is not None:
@@ -533,10 +577,17 @@ def parse_args(argv=None):
     profile = dict(profiles[pname]) if pname in profiles else {}
     init_from = profile.pop("init_from", None)  # a profile may name the checkpoint it starts from
     if args.finetune_from is None and args.resume is None:
+        if init_from and not args.tag:
+            ap.error(f"profile {pname!r} fine-tunes {init_from}: give the run a --tag, so that the source run's best.pt / "
+                     "last.pt can never be overwritten")
         args.finetune_from = init_from
     if args.finetune_from and not args.tag:
         ap.error("--finetune-from needs --tag, so that the source run's best.pt / last.pt can never be overwritten")
     tc.update(profile)  # finetune.<name> overrides training: epochs, learning_rate, accum_steps, loss_weights, target_clamp ...
+    missing = [k for k in DEFAULT_WEIGHTS if k not in tc["loss_weights"]]
+    if missing:
+        where = f"finetune.{pname}.loss_weights (it replaces training.loss_weights)" if "loss_weights" in profile else "training.loss_weights"
+        ap.error(f"{where} must list every base loss term: missing {missing} (give 0 to switch one off)")
     if args.target_clamp is not None:
         tc["target_clamp"] = args.target_clamp
     if args.rel_l2_eps is not None:
@@ -545,7 +596,13 @@ def parse_args(argv=None):
         term, _, value = item.partition("=")
         if term not in (*DEFAULT_WEIGHTS, *OPTIONAL_WEIGHTS) or not value:
             ap.error(f"--loss-weight expects TERM=WEIGHT with TERM in {[*DEFAULT_WEIGHTS, *OPTIONAL_WEIGHTS]}, got {item!r}")
-        tc["loss_weights"] = {**tc["loss_weights"], term: float(value)}
+        try:
+            weight = float(value)
+        except ValueError:
+            ap.error(f"--loss-weight {item!r}: {value!r} is not a number")
+        if not (math.isfinite(weight) and weight >= 0):
+            ap.error(f"--loss-weight {item!r}: a weight must be finite and >= 0")
+        tc["loss_weights"] = {**tc["loss_weights"], term: weight}
     cfg["training"] = tc
     args.profile = pname if pname in profiles else None
     for name, key in (("epochs", "epochs"), ("batch_size", "batch_size"), ("lr", "learning_rate"),
@@ -556,8 +613,11 @@ def parse_args(argv=None):
         args.accum_steps = tc.get("accum_steps", 1)
     if args.workers is None:
         args.workers = tc.get("workers", 4)
-    if args.accum_steps < 1:
-        ap.error("--accum-steps must be at least 1")
+    for name in ("epochs", "batch_size", "tbptt", "accum_steps"):
+        if getattr(args, name) < 1:
+            ap.error(f"--{name.replace('_', '-')} must be at least 1")
+    if args.workers < 0:
+        ap.error("--workers must be >= 0")
     args.eps = cfg["data"]["epsilon"]  # demodulation epsilon: the relative-L2 loss re-modulates the albedo with it
     return args, cfg
 
@@ -573,8 +633,10 @@ def main():
     last_path, best_path = ckpt_dir / f"last{tag}.pt", ckpt_dir / f"best{tag}.pt"
     resume = None if args.resume is None else (last_path if args.resume == "last" else resolve(args.resume))
     finetune = resolve(args.finetune_from) if args.finetune_from else None
-    if resume is None and last_path.exists() and not args.overwrite:
-        sys.exit(f"{last_path} exists: pass --resume to continue that run or --overwrite to start over")
+    if resume is None and not args.overwrite:
+        existing = [p for p in (last_path, best_path) if p.exists()]
+        if existing:
+            sys.exit(f"{' and '.join(str(p) for p in existing)} exist(s): pass --resume to continue that run or --overwrite to start over")
     if resume is not None and not resume.exists():
         sys.exit(f"cannot resume: {resume} does not exist")
     if finetune is not None and not finetune.exists():
@@ -594,11 +656,23 @@ def main():
         print(f"fine-tuning from {finetune} (epoch {src['epoch']}: val full PSNR {sv['psnr']:.2f} dB, SSIM {sv['ssim']:.3f}, "
               f"bias {sv['bias']:+.4f}); writing {best_path.name} / {last_path.name} / {log_dir}", flush=True)
     if resume is not None:
-        state = load_checkpoint(resume, model, optimizer, scheduler, scaler)
+        state = torch.load(resume, map_location="cpu", weights_only=True)
+        if "optimizer" not in state:
+            sys.exit(f"{resume} has no optimizer state (a best*.pt snapshot): resume from the run's last*.pt, or start a new "
+                     f"run from its weights with --finetune-from {resume} --tag NAME")
+        stored_tag = state.get("args", {}).get("tag")
+        mismatches = recipe_mismatches(state, args, criterion)
+        if mismatches:
+            owner = f"the run --tag {stored_tag}" if stored_tag else "the untagged base run"
+            sys.exit(f"{resume} belongs to {owner}, trained with other settings than this command: {'; '.join(mismatches)}. "
+                     f"Resume it with that run's own command line plus --resume, so that it keeps its recipe and its own files")
+        load_checkpoint(resume, model, optimizer, scheduler, scaler, state=state)
         if scheduler.T_max != args.epochs:  # the cosine length is restored from the checkpoint; a mismatch would silently bend the lr curve
             sys.exit(f"{resume} belongs to a {scheduler.T_max}-epoch cosine schedule but this run has --epochs {args.epochs}: "
                      f"continue it with --epochs {scheduler.T_max}, or drop --resume and pass --overwrite to start over")
         start_epoch, best_psnr = state["epoch"], state["best_psnr"]
+        if best_path.exists():  # best*.pt is written before last*.pt: after a crash between the two it holds the newer record
+            best_psnr = max(best_psnr, torch.load(best_path, map_location="cpu", weights_only=True).get("best_psnr", -math.inf))
         print(f"resumed {resume} after {start_epoch} completed epoch(s), best val PSNR {best_psnr:.2f} dB")
 
     train_ds = LuminaDataset("train", cfg=cfg["data"])
@@ -654,8 +728,8 @@ def main():
                 writer.add_image("val/grid", np.asarray(grid.resize((grid.width // 2, grid.height // 2), Image.LANCZOS)),
                                  epoch + 1, dataformats="HWC")
             full_psnr = metrics["variants"]["full"]["psnr"]
-            improved = full_psnr > best_psnr
-            best_psnr = max(best_psnr, full_psnr)
+            improved = math.isfinite(full_psnr) and full_psnr > best_psnr  # a NaN epoch (diverged) never becomes best
+            best_psnr = full_psnr if improved else best_psnr
             summary = {"epoch": epoch + 1, "best_psnr": best_psnr, "val": metrics, "model_cfg": cfg["model"], "args": vars(args),
                        "loss_weights": criterion.weights,
                        "loss_cfg": {"target_clamp": criterion.target_clamp, "rel_l2_eps": criterion.rel_l2_eps,

@@ -21,6 +21,7 @@ import sys
 
 import numpy as np
 
+import Imath  # ships with the OpenEXR wheel
 import OpenEXR
 
 ALBEDO_GUARD = 1e-2   # albedo below this (sky / pure black) falls back to 1.0 before dividing
@@ -44,6 +45,31 @@ def load_exr_channels(path):
         for name, ch in part.channels.items():
             out[_strip_layer(name)] = np.asarray(ch.pixels)
     return out
+
+
+# the per-channel names (layer prefix stripped) that load_exr() needs; a test checks that load_exr rejects each of them when it is missing
+REQUIRED_CHANNELS = ("Combined.R", "Combined.G", "Combined.B", "Depth.Z", "Normal.X", "Normal.Y", "Normal.Z",
+                     "Vector.X", "Vector.Y", "Vector.Z", "Vector.W", "Diffuse Color.R", "Diffuse Color.G", "Diffuse Color.B",
+                     "Glossy Color.R", "Glossy Color.G", "Glossy Color.B")
+
+
+def inspect_exr(path):
+    """(width, height, {short channel names}) of an EXR from its headers alone (no pixel is decoded, ~1 ms per file).
+
+    Raises ValueError when the parts disagree on the data window or the file cannot be read as OpenEXR."""
+    try:
+        parts = OpenEXR.File(str(path), header_only=True).parts
+    except Exception as exc:  # not an EXR, truncated, unreadable
+        raise ValueError(f"{os.path.basename(str(path))} cannot be read as an OpenEXR file ({exc})") from exc
+    names, sizes = set(), set()
+    for part in parts:
+        names.update(_strip_layer(ch.name) for ch in part.header["channels"])
+        lo, hi = part.header["dataWindow"]
+        sizes.add((int(hi[0] - lo[0] + 1), int(hi[1] - lo[1] + 1)))
+    if len(sizes) != 1:
+        raise ValueError(f"{os.path.basename(str(path))}: its parts have different sizes {sorted(sizes)}")
+    width, height = sizes.pop()
+    return width, height, names
 
 
 def load_exr(path):
@@ -74,6 +100,31 @@ def load_exr(path):
     if "Environment" in ch:
         d["env"] = ch["Environment"][..., :3]
     return {k: np.ascontiguousarray(v, dtype=np.float32) for k, v in d.items()}
+
+
+def load_noisy(path):
+    """Only the Combined pass of a LuminaRT EXR -> float32 (H, W, 3), bit-identical to load_exr(path)["noisy"].
+
+    The renders are multi-part files whose first part is ViewLayer.Combined; the classic InputFile API reads just that part and
+    skips decoding the six other passes (~4x faster), which is all the second noise seed and the references need. Falls back to
+    load_exr when the first part holds no Combined RGB.
+    """
+    f = OpenEXR.InputFile(str(path))
+    try:
+        header = f.header()
+        rgb = {}
+        for name in header["channels"]:
+            layer, _, comp = name.rpartition(".")
+            if layer.rsplit(".", 1)[-1] == "Combined" and comp in ("R", "G", "B"):
+                rgb[comp] = name
+        if len(rgb) != 3:
+            return load_exr(path)["noisy"]
+        dw = header["dataWindow"]
+        w, h = dw.max.x - dw.min.x + 1, dw.max.y - dw.min.y + 1
+        raw = f.channels([rgb["R"], rgb["G"], rgb["B"]], Imath.PixelType(Imath.PixelType.FLOAT))
+    finally:
+        f.close()
+    return np.stack([np.frombuffer(c, dtype=np.float32).reshape(h, w) for c in raw], axis=-1)
 
 
 def demodulate(noisy, albedo, eps=EPSILON):

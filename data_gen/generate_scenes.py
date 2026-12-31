@@ -10,7 +10,7 @@ so Cycles can evaluate the previous/next frame transforms for the Vector pass on
 the first and last rendered frame as well.
 
 Usage (standalone, mostly for debugging):
-    blender --background --python data_gen/generate_scenes.py -- --seed 3 --save-blend scene.blend
+    blender --background --factory-startup --python-exit-code 1 --python data_gen/generate_scenes.py -- --seed 3 --save-blend scene.blend
 """
 import math
 import random
@@ -304,18 +304,23 @@ def build_props(rng, cam_ends):
     return movers
 
 
-def camera_world_to_view(cam, seq_len):
-    """Per rendered frame, the 3x3 rotation taking world-space vectors (the Normal pass) to Blender camera space.
+def view_rotation(cam):
+    """The 3x3 rotation taking world-space vectors (the Normal pass) to Blender camera space, for the scene's CURRENT frame.
 
-    Camera space: +X right, +Y up, +Z towards the viewer (the camera looks down -Z). Entry t belongs to file frame t
-    (Blender frame t + 1). src/dataset.py flips Y on top of this to get the image-aligned frame (+Y down).
+    Camera space: +X right, +Y up, +Z towards the viewer (the camera looks down -Z). src/dataset.py flips Y on top of this to get
+    the image-aligned frame (+Y down). Shared by the dataset renderer and scripts/blender_export_passes.py.
     """
+    r = cam.matrix_world.to_quaternion().to_matrix()  # camera -> world, exactly orthonormal
+    return [list(row) for row in r.transposed()]
+
+
+def camera_world_to_view(cam, seq_len):
+    """Per rendered frame, view_rotation(cam). Entry t belongs to file frame t (Blender frame t + 1)."""
     scene = bpy.context.scene
     out = []
     for frame in range(1, seq_len + 1):
         scene.frame_set(frame)
-        r = cam.matrix_world.to_quaternion().to_matrix()  # camera -> world, exactly orthonormal
-        out.append([list(row) for row in r.transposed()])
+        out.append(view_rotation(cam))
     scene.frame_set(scene.frame_start)
     return out
 
