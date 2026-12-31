@@ -1,6 +1,6 @@
 # LuminaRT
 
-**Real-time neural denoising of 1-sample-per-pixel path-traced video, trained without a single clean image.** A recurrent U-Net learns Noise2Noise-style from pairs of independent 1-SPP Blender Cycles renders and reuses its previous output through motion-vector reprojection; on 20 held-out scenes it lifts 1-SPP frames from 10.67 dB to 26.96 dB PSNR (against 512-SPP references) and cuts temporal flicker 16.5x, running as a static FP16 ONNX graph in ONNX Runtime.
+**Real-time neural denoising of 1-sample-per-pixel path-traced video, trained without a single clean image.** A recurrent U-Net learns Noise2Noise-style from pairs of independent 1-SPP Blender Cycles renders and reuses its previous output through motion-vector reprojection; on 20 held-out scenes it lifts 1-SPP frames from 10.67 dB to 26.96 dB PSNR (against 512-SPP references) and cuts temporal flicker 16.5x, running as a static FP16 ONNX graph in ONNX Runtime. A single command also denoises your own Blender scene or exported EXR passes ([Use Your Own Blender Scene / EXRs](#use-your-own-blender-scene--exrs)).
 
 <!--
   DEMO GIF: record the viewer (RT\Scripts\python.exe runtime\viewer.py, Split Compare on seq_0019), save it as docs/demo.gif,
@@ -22,7 +22,7 @@ All numbers are measured on the 20 validation scenes, which are never used for t
 | v1 unbiased fine-tune (`best_unbiased.pt`, epoch 14) | 26.73 | 0.637 | -0.0036 | 0.0309 |
 | **LuminaRT v2 locked (`best_v2.pt`, epoch 17), ONNX Runtime FP16** | **26.96** | **0.644** | **-0.0004** | **0.0303** |
 
-*Bias* is the signed mean display-space error against the reference (0 = unbiased, negative = too dark). *Flicker* is the mean of |mask * (O_t - warp(O_t-1))| in the log-irradiance domain, so the shipped model's 0.0303 against the input's 0.4994 is a 16.5x reduction. Rows 1-3 are PyTorch validation passes; row 4 runs the exported 512x512 FP16 graph through ONNX Runtime, and its PSNR / SSIM equal the PyTorch checkpoint's.
+*Bias* is the signed mean display-space error against the reference (0 = unbiased, negative = too dark). *Flicker* is the mean of |mask * (O_t - warp(O_t-1))| in the log-irradiance domain, so the shipped model's 0.0303 against the input's 0.4994 is a 16.5x reduction. Rows 1-3 are PyTorch validation passes; row 4 runs the exported 512x512 FP16 graph through ONNX Runtime with the plain engine history (`runtime/denoiser_engine.py --smoke`, the pipeline the viewer runs, the v2.0.0 behaviour), and its PSNR / SSIM equal the PyTorch checkpoint's. `runtime/denoise_seq.py`, and so the Blender bridge, also resets the history of background pixels by default; see [Supported inputs and limitations](#supported-inputs-and-limitations).
 
 The base model's flicker is the lowest in the table, but it is not a win: its output is as dark as the noisy input (-0.1435 against -0.1332). See [Engineering findings](#engineering-findings).
 
@@ -81,7 +81,7 @@ The v2 run took 27.7 minutes for 20 epochs on the laptop GPU (about 83 s per epo
 7. **The disocclusion mask needed the camera's depth shift removed.** Forward camera motion changes every static surface's depth by about the same amount; without subtracting the per-image median shift, the median mask on static geometry sat at about 0.58 instead of about 1.
 8. **ONNX export needed two fixes.** The legacy TorchScript exporter (`dynamo=False`, opset 17) emitted dynamic shape arithmetic for the 1080p pad and an undeclared output shape, so a `StaticExport` wrapper (constant pad and crop, declared static shapes) produces fully static graphs; and ONNX Runtime's FP16 converter output was not topologically sorted, so the graph is sorted before `onnx.checker` runs with `full_check`. Demodulation, warping, the mask and remodulation stay outside the graph (the engine runs them in PyTorch).
 9. **ONNX Runtime pitfalls on Windows.** `onnxruntime-gpu` is pinned to 1.26.0, the last CUDA 12 build (1.27+ needs CUDA 13 and silently falls back to the CPU provider next to a cu124 PyTorch); `import torch` must come before `import onnxruntime` so torch's bundled CUDA / cuDNN DLLs are the ones loaded; `prefer_nhwc=1` took the 720p graph from 36 ms to 26.6 ms; CUDA graphs, workspace caps, fp32 I/O and channel padding did not help (padding to multiples of 8 was 1.9x slower); and the WDDM driver spills VRAM into system memory when PyTorch's cache and ORT's arenas coexist, so the export script releases PyTorch's cache between stages.
-10. **Launch overhead, not bandwidth, dominated the code around the network.** On this laptop each small PyTorch op costs about 15-20 µs to launch, and the warp + disocclusion stage built the same sampling grid four times per frame. Building it once and sampling history, depth and normals in one `grid_sample` (bit-identical, checked with `torch.equal`) took that stage from 4.0 ms to 1.2 ms. Uploading only the five network inputs from pinned memory, instead of all seven frame fields from pageable memory, took the upload from 3.6 ms to 1.1 ms. Together the whole engine went from 17.7 ms to 10.9 ms per frame (same GPU, same day, unchanged output; see the timing caveat under Runtime performance). Reading only the Combined part of the second-seed and reference EXRs (bit-identical) cut sequence decoding from 0.70 s to 0.48 s for training sequences and from 1.05 s to 0.57 s for validation sequences.
+10. **Launch overhead, not bandwidth, dominated the code around the network.** On this laptop each small PyTorch op costs about 15-20 µs to launch, and the warp + disocclusion stage built the same sampling grid four times per frame. Building it once and sampling history, depth and normals in one `grid_sample` (bit-identical, checked with `torch.equal`) took that stage from 4.0 ms to 1.2 ms. Uploading only the five network inputs from pinned memory, instead of all seven frame fields from pageable memory, took the upload from 3.6 ms to 1.1 ms. Together the whole engine went from 17.7 ms to 11.1 ms per frame (same GPU, unchanged output; the 11.1 ms is the final idle-GPU re-time under Runtime performance). Reading only the Combined part of the second-seed and reference EXRs (bit-identical) cut sequence decoding from 0.70 s to 0.48 s for training sequences and from 1.05 s to 0.57 s for validation sequences.
 
 ## Runtime performance
 
@@ -89,19 +89,21 @@ RTX 3060 Laptop GPU (6 GB), FP16 ONNX graphs (opset 17, static shapes, 1.6 MB ea
 
 | Graph | ORT kernels (mean, p99) | End to end, incl. host copies | Full engine pipeline | VRAM |
 |---|---:|---:|---:|---:|
-| 512x512 (viewer size) | **8.09 ms** (9.86), 123.6 FPS | 9.46 ms, 105.7 FPS | **10.9 ms**, about 92 FPS | 0.81 GB engine process (ORT session +0.55 GB) |
-| 1280x720 | 26.50 ms (27.9), 37.7 FPS | 29.33 ms, 34.1 FPS | 32.2 ms (512 frame mirror-tiled up) | about 1.1 GB for ORT |
+| 512x512 (viewer size) | **8.09 ms** (9.86), 123.6 FPS | 9.46 ms, 105.7 FPS | **11.1 ms** (p99 14.0), about 90 FPS | 0.81 GB engine process (ORT session +0.55 GB) |
+| 1280x720 | 26.50 ms (27.9), 37.7 FPS | 29.33 ms, 34.1 FPS | **32.2 ms** (median 32.1, p95 34.0), about 31 FPS, with the desktop at 0.84% of the 3D engine (512 frame mirror-tiled up); 35.4-36.4 ms in three earlier runs with the desktop using the GPU (see below) | 1.72 GB engine process (about 1.1 GB for ORT) |
 | 1920x1080 | 61.00 ms (63.4), 16.4 FPS | 67.01 ms, 14.9 FPS | not measured | about 4.4 GB for ORT |
 
-"Full engine pipeline" is `runtime/denoiser_engine.py --smoke --sequences all` end to end: upload, log-demodulation, warp, disocclusion mask, channel packing, the ONNX Runtime call, and remodulation, averaged over all validation frames. About 3.1 ms of the 10.9 ms is PyTorch work outside the graph plus synchronisation; before the optimisations in finding 10 it was 8.8 ms of 17.7 ms. **Timing caveat:** the 10.9 ms and 32.2 ms figures were captured on an idle GPU just before two last edits that change no GPU work (the ONNX Runtime session now forbids silent CPU fallback, and asynchronous copies are restricted to CUDA targets). The final code reproduces the same PSNR / SSIM, but its own timing run was disturbed by another application using the GPU, so one more idle-GPU timing pass is still to be run before this branch is merged to `main`.
+"Full engine pipeline" is `runtime/denoiser_engine.py --smoke --sequences all` end to end: upload, log-demodulation, warp, disocclusion mask, channel packing, the ONNX Runtime call, and remodulation, over all 320 validation frames (20 sequences x 8 frames x 2 seeds). Per stage at 512x512 (mean ms): upload 1.06, demodulation 0.32, warp + mask 1.21, packing 0.23, ONNX Runtime 7.91, remodulation 0.37; about 3.2 ms of the 11.1 ms is PyTorch work outside the graph plus synchronisation (before the optimisations in finding 10: 8.8 ms of 17.7 ms).
 
-**The blueprint's latency targets were missed.** The targets were 4.5 ms at 720p and 8.0 ms at 1080p; the measured 26.5 ms and 61.0 ms are 5.9x and 7.6x over. The network costs 164 GFLOP per 720p frame (371 GFLOP at 1080p) and ONNX Runtime sustains about 6 TFLOP/s on this GPU, so the targets would need about 36 and 46 TFLOP/s. The full-resolution convolutions are 52% of the multiply-accumulates. Closing the gap takes a network with roughly 5-8x fewer FLOPs or TensorRT; this release keeps the ONNX Runtime baseline. All timings here were taken with the GPU otherwise idle; they rise when other applications share it, and the viewer's telemetry panel shows the live per-stage breakdown.
+**Idle-GPU re-time of the final code.** `nvidia-smi` cannot initialise NVML on this machine, so GPU load was read from the Windows per-engine counters (`\GPU Engine(*)\Utilization Percentage`). For the 512x512 graph the other processes used 0.9% of the 3D engine before and after the run: mean 11.10 ms, median 10.97, p95 12.43, p99 13.97 (min 8.94, max 16.40), 90.1 FPS, ONNX Runtime kernels alone 7.91 ms (p99 9.56), 0.81 GB of VRAM for the process, and the same 26.96 dB / 0.644 with no NaN or Inf values. A second run with the desktop compositor and a chat application active (4.8% of the 3D engine, sampled during the run) took 13.98 ms mean (p99 27.65): the many small PyTorch kernels of the pre- and post-processing time-slice badly against other GPU work, so the idle figure is only valid for an idle GPU. The 720p graph was re-timed idle with the same command (`runtime\denoiser_engine.py --smoke --sequences all --onnx checkpoints\luminart_720p_fp16.onnx`, the 512x512 validation frames mirror-tiled up to 1280x720), this time with the load of the other processes sampled once a second during the run itself: 0.84% of the 3D engine on average (maximum 1.09%, 38 samples; the editor 0.5% and the desktop compositor 0.3%), against 0.74% before and 0.79% after. Mean 32.16 ms, median 32.07, p95 33.96 (ONNX Runtime kernels alone 26.23 ms), about 31 FPS, 1.72 GB of VRAM for the process, and 26.99 dB / 0.642 with no NaN or Inf values. That confirms the 32.2 ms measured earlier and kept in the table. Three earlier runs (2026-12-27) with the desktop busy took 36.4, 35.4 and 36.0 ms mean (median 34.6-35.3, p95 41-44, p99 48-53), but the load of the other processes was sampled differently in each. Run 1 (36.4 ms): sampled only before and after the run, at 1.0% (peak 1.7%) and 3.8% (peak 12.6%) of the 3D engine, so the load during the run is unknown. Run 2 (35.4 ms): sampled during the run, 6.5% on average (peak 9.9%), with 4.3% before and 5.9% after. Run 3 (36.0 ms): sampled during the run, 4.7% (peak 7.1%), with 4.4% after. The load was mostly the desktop compositor and a chat application. So the 36 ms figures are what 720p costs with a normal desktop running, and 32.2 ms what it costs on an idle GPU.
+
+**The blueprint's latency targets were missed.** The targets were 4.5 ms at 720p and 8.0 ms at 1080p; the measured 26.5 ms and 61.0 ms are 5.9x and 7.6x over. The network costs 164 GFLOP per 720p frame (371 GFLOP at 1080p) and ONNX Runtime sustains about 6 TFLOP/s on this GPU, so the targets would need about 36 and 46 TFLOP/s. The full-resolution convolutions are 52% of the multiply-accumulates. Closing the gap takes a network with roughly 5-8x fewer FLOPs or TensorRT; this release keeps the ONNX Runtime baseline. Timings rise when other applications share the GPU, and the viewer's telemetry panel shows the live per-stage breakdown.
 
 **Parity.** The ONNX Runtime FP16 engine reproduces `best_v2.pt` on the whole validation set (26.96 dB / 0.644 full, 25.50 / 0.482 spatial-only, no NaN or Inf values). At 720p and 1080p the FP16 graphs stay within about 1e-2 log units of PyTorch (display PSNR against PyTorch 74.8 dB); the FP32 graphs match to 4e-6.
 
 ## Verification
 
-**98 automated tests, all passing** (`unittest`, one file per phase):
+**177 automated tests, all passing** (`unittest`, one file per phase):
 
 | Suite | Tests | Covers |
 |---|---:|---|
@@ -109,10 +111,11 @@ RTX 3060 Laptop GPU (6 GB), FP16 ONNX graphs (opset 17, static shapes, 1.6 MB ea
 | `tests/test_phase3.py` | 42 | display transform and metrics (exact bias / flicker values, NaN handling), TBPTT unroll, relative L2, Noise2Noise pairing of every loss term, edge-aware terms, gradient accumulation and the fp16 unscale-then-clip order, fine-tune profiles and argument checks, validation, checkpoints, resume and the guards that keep a run from overwriting another run's files |
 | `tests/test_phase4.py` | 15 | export contract and static shapes, FP16 graph, ORT CUDA parity, the locked checkpoint and every setting it was trained with, the 512 viewer graph |
 | `tests/test_phase5.py` | 16 | engine pipeline against the training pipeline, pinned inputs-only upload, mirror tiling, viewer pixel logic, seek replay equal to sequential playback, a headless self-test that drives the real GUI |
+| `tests/test_phase6.py` | 79 | the EXR sequence denoiser and the Blender bridge: input validation, static-size rejection and output guards that see through path aliases (`\\?\` and `\\localhost\C$` spellings, junctions), cut frames, camera changes and frame-number gaps against a fresh engine, single frames and sequences beyond 8 frames, black albedo / emissive / firefly / sky / non-finite pixels, the clamped linear EXR, the auto exposure on a black first frame, the MP4 / GIF step with a stubbed `ffmpeg`, a stand-in Blender for failure propagation, timeouts, Ctrl-C and cleanup, and real Blender runs on unseen scenes, including the working-space, pixel-aspect, Freestyle and camera warnings (skipped, with the reason, when Blender or CUDA is missing) |
 
-Tests that compare against the shipped model (`checkpoints/best_v2.pt` and its ONNX graphs) report themselves as skipped when those files are absent.
+Tests that need the shipped model (`checkpoints/best_v2.pt` and its ONNX graphs), a CUDA GPU or Blender report themselves as skipped, with the reason, when those are absent. Checked on a code-only copy of the repository without `checkpoints/`: all five suites finish with no failures or errors (177 tests, 72 skipped). `dataset/` is a separate requirement: the phase 2 and 3 tests that read validation frames need it and error without it.
 
-**12-bug mutation testing.** `tests/mutation_check.py` copies the code and checkpoints to a temporary directory and points the copy's config at the real dataset (read only, nothing is linked), so the working tree is never touched. It then injects one realistic one-line bug at a time and requires the test named for that bug to fail. It first confirms that every target test passes, unskipped, on the unmutated copy; a timeout, crash or skip is reported as a harness problem, never as a catch.
+**26-bug mutation testing.** `tests/mutation_check.py` copies the code and checkpoints to a temporary directory and points the copy's config at the real dataset (read only, nothing is linked), so the working tree is never touched. It then injects one realistic one-line bug at a time and requires the test named for that bug to fail. It first confirms that every target test passes, unskipped, on the unmutated copy; a timeout, crash or skip is reported as a harness problem, never as a catch.
 
 | | Injected bug | Caught by |
 |---|---|---|
@@ -128,8 +131,22 @@ Tests that compare against the shipped model (`checkpoints/best_v2.pt` and its O
 | M10 | flicker averaged over T instead of the T - 1 frames with a predecessor | `test_phase3` `test_bias_and_flicker_on_a_known_clip` |
 | M11 | training augmentation never rotates | `test_phase2` `test_training_items_draw_every_flip_rotation_and_varied_crops` |
 | M12 | a fresh run overwrites an existing `best_<tag>.pt` | `test_phase3` `test_a_fresh_run_never_overwrites_an_existing_best_checkpoint` |
+| M13 | a cut frame does not reset the recurrent history | `test_phase6` `test_a_cut_frame_resets_the_history_exactly_like_a_fresh_start` |
+| M14 | frames of the wrong size are not rejected (they would be tiled or distorted) | `test_phase6` `test_a_resolution_that_does_not_match_the_graph_is_rejected_loudly` |
+| M15 | the guard against writing into `dataset/`, `checkpoints/` and `runs/` is inverted | `test_phase6` `test_outputs_in_dataset_checkpoints_or_runs_are_refused_unless_overridden` |
+| M16 | `--cut-frames` Blender frame numbers map to the file one frame too early | `test_phase6` `test_cut_frame_numbers_map_to_files_and_unknown_cuts_are_errors` |
+| M17 | camera changes on the timeline no longer start a new history | `test_phase6` `test_camera_changes_join_the_explicit_cuts_and_every_number_is_a_blender_frame` |
+| M18 | the export saves the user's `.blend` back to disk | `test_phase6` `test_unseen_scene_single_frame_still` |
+| M19 | camera rotation stored camera-to-world instead of world-to-camera | `test_phase6` `test_the_bridge_reproduces_the_dataset_passes_and_rotations_of_a_dataset_scene` |
+| M20 | background pixels keep their zero motion vectors (a moving camera smears a gradient sky) | `test_phase6` `test_background_pixels_never_reproject_their_history_by_default` |
+| M21 | input sanitation catches NaN but lets Inf through | `test_phase6` `test_non_finite_values_are_replaced_and_counted_and_finite_extremes_are_clamped` |
+| M22 | a non-finite network output stays in the recurrent history | `test_phase6` `test_a_non_finite_network_output_is_replaced_and_drops_the_history` |
+| M23 | the linear EXR keeps the negative radiance the remodulation produces in dark regions | `test_phase6` `test_the_linear_exr_is_clamped_to_zero_and_the_raw_negative_radiance_is_reported` |
+| M24 | `--exposure auto` keys on a black first frame (every PNG about 45x too bright) | `test_phase6` `test_a_black_first_frame_does_not_key_the_exposure_and_its_png_follows_with_the_locked_one` |
+| M25 | a gap in the frame numbers (1, 3, 5, 7) does not reset the history | `test_phase6` `test_gaps_in_the_frame_numbers_reset_the_history_at_every_gap` |
+| M26 | the protected-folder guard compares path text only, so an alias of `runs/` or `dataset/` is accepted | `test_phase6` `test_a_junction_to_a_protected_folder_is_seen_through_by_the_ancestor_walk` |
 
-All 12 are caught. The first version of the harness had M1–M7 and caught only 6: M3 passed every test until `TestNoise2NoisePairing` was added. M8–M12 were added after a review of the test suite found no test that checked those behaviours; each has its own new test.
+All 26 are caught. The first version of the harness had M1–M7 and caught only 6: M3 passed every test until `TestNoise2NoisePairing` was added. M8–M12 were added after a review of the test suite found no test that checked those behaviours; each has its own new test. M13–M22 cover the invariants of the Blender / EXR pipeline, and M23–M26 those added by the v3 bug-hunt (the clamped EXR, the exposure of a black first frame, frame-number gaps and path aliases).
 
 ## Quickstart
 
@@ -162,17 +179,71 @@ RT\Scripts\python.exe src\export_onnx.py --checkpoint checkpoints\best_v2_locked
 RT\Scripts\python.exe runtime\denoiser_engine.py --smoke --sequences all
 RT\Scripts\python.exe runtime\viewer.py [--sequence seq_0010] [--fps 10] [--paused] [--onnx checkpoints\luminart_720p_fp16.onnx]
 
+# your own scene: a .blend through headless Blender + LuminaRT, or exported EXR passes (see "Use Your Own Blender Scene / EXRs")
+RT\Scripts\python.exe scripts\render_and_denoise.py --blend scene.blend --output clean --frames 1:24 --save-compare
+RT\Scripts\python.exe runtime\denoise_seq.py --input passes --output clean [--onnx 720p] [--cut-frames 25,61] [--save-compare]
+
 # tests
 RT\Scripts\python.exe tests\test_phase2.py
 RT\Scripts\python.exe tests\test_phase3.py
 RT\Scripts\python.exe tests\test_phase4.py
 RT\Scripts\python.exe tests\test_phase5.py
+RT\Scripts\python.exe tests\test_phase6.py
 RT\Scripts\python.exe tests\mutation_check.py
 ```
 
 `export_onnx.py` exports `best_v2.pt` by default; the tests and the viewer expect the shipped graphs in `checkpoints\`, so export a retrained model with `--out-dir` (and pass `--onnx` to the viewer). Re-training with `--tag v2_locked` uses the same recipe as the shipped checkpoint (a test checks every stored setting against the profile) but is not guaranteed to be bit-exact. A run never writes over another run's files: a fresh run refuses to start while its `best_<tag>.pt` or `last_<tag>.pt` exists, and `--resume` refuses a checkpoint whose tag or recipe differs from the command line. `data_gen\add_camera_meta.py` only back-fills camera rotations into datasets rendered before they were recorded; a fresh render already contains them.
 
 **Viewer controls.** Pick the sequence, play / pause / step / scrub (Space, Left / Right), toggle *Full temporal* against *Spatial-Only* (the history resets), choose Split Compare (drag on the image to move the wipe) or one of nine single views (1-SPP input, denoised, 512-SPP reference, absolute-error heatmap, albedo, normals, depth, disocclusion mask, motion vectors), and adjust exposure. The telemetry panel shows the provider and precision, ORT kernel time and the per-stage pipeline breakdown, process VRAM, and live PSNR / SSIM against the 512-SPP reference.
+
+## Use Your Own Blender Scene / EXRs
+
+LuminaRT denoises Cycles renders from their **multi-layer EXR passes** (the noisy Combined pass plus albedo, normals, depth and motion vectors); it cannot denoise a finished PNG or MP4. There are two entry points on one engine.
+
+**A `.blend` file** (needs Blender 5.x, found through `--blender`, `LUMINART_BLENDER`, `PATH` or `C:\Program Files\Blender Foundation`):
+
+```powershell
+# an animation: Blender frames 1 to 24 at 1 SPP and 512x512; clean\ gets linear EXRs, PNGs, compare.gif or .mp4, report.json
+RT\Scripts\python.exe scripts\render_and_denoise.py --blend scene.blend --output clean --frames 1:24 --save-compare
+# one still render at 1280x720 (the 720p graph needs about 1.1 GB of VRAM; --res 1080p about 4.4 GB, with a warning)
+RT\Scripts\python.exe scripts\render_and_denoise.py --blend model.blend --output clean --frames 1:1 --res 720p
+```
+
+**Exported EXRs** (no Blender needed):
+
+```powershell
+RT\Scripts\python.exe runtime\denoise_seq.py --input passes --output clean --save-compare
+RT\Scripts\python.exe runtime\denoise_seq.py --input passes --output clean --onnx 720p --cut-frames 25,61   # history reset at scene cuts
+```
+
+`passes\` holds `frame_0000_seedA.exr, frame_0001_seedA.exr, ...` (multi-part Cycles EXRs with the parts Combined, Depth, Normal, Vector, Diffuse Color and Glossy Color) and a `meta.json` with `frames_rendered` and `camera_world_to_view`: one world-to-camera rotation per frame, which turns the world-space Normal pass into the view-space normals the network was trained on (optionally `blender_frames`, the Blender frame number of each file). `--keep-passes` leaves exactly that folder behind, the dataset renderer writes it, and `dataset\val\seq_0019` is a valid input (its 512-SPP references are scored automatically).
+
+**What the bridge does.** Two processes, so all of Blender's OptiX memory is gone before inference starts. Phase A runs headless Blender (`--factory-startup --disable-autoexec --python-exit-code 1`, under a timeout) and exports the dataset's passes with the dataset's own `enable_passes` and `view_rotation` code; a test rebuilds a validation scene, exports it through the bridge and finds the albedo, normal, depth, motion-vector and environment passes of all 8 frames bit-identical to the stored dataset (the noisy Combined pass agrees to within GPU run-to-run noise). Phase B runs `denoise_seq.py` on them. The `.blend` is never saved: its SHA-256 is compared before and after and recorded in `report.json`. In memory the export forces Cycles with its own denoiser off, no motion blur, no render border, one view layer without a sample override, the compositor bypassed (a scene's compositor tree cannot alter the raw passes), square pixels (another pixel aspect is reset to 1:1, with a warning) and the preset's resolution (an aspect-ratio change is reported); lights, bounces, materials, world and camera stay the artist's. Frame numbers (`--frames`, `--cut-frames`, `--ref-frames`) are Blender frame numbers and name the outputs (`denoised_0001.exr` is Blender frame 1); camera switches on the timeline start a new history automatically. Further options: `--spp`, `--seed`, `--ref-spp 256` (renders high-SPP references of a few frames and reports PSNR / SSIM on your scene), `--work-dir`, `--keep-passes`, `--timeout`, `--spatial-only`, `--exposure`, `--cpu-fallback`, `--allow-autoexec` (see [Supported inputs and limitations](#supported-inputs-and-limitations)). Ctrl-C kills the whole process tree of Blender or of the denoiser and removes the temporary pass files the bridge created: a `--work-dir` that existed before the run stays in place, and with `--keep-passes` finished passes are kept.
+
+**Outputs.** `denoised_XXXX.exr` (linear 32-bit float RGB, clamped to >= 0.0, ready for compositing), `denoised_XXXX.png` (ACES filmic + sRGB at one exposure for the whole sequence: `--exposure auto`, or a multiplier), `compare_XXXX.png` with `compare.mp4` (ffmpeg on PATH) or `compare.gif`, and `report.json` (resolution, graph and checkpoint metadata, execution provider, per-frame timing mean / median / p95 / p99, VRAM, history resets with their reasons, `working_space`, NaN / Inf counts, PSNR / SSIM when references exist). Four details that are easy to trip over:
+
+- **The linear EXR has no negative values.** The remodulation, `(exp(out) - 1) * albedo`, can dip below zero in dark and black-albedo regions (about -0.3 at the worst measured), so the written `denoised_XXXX.exr` is clamped at 0.0. `report.json` keeps the raw output in `linear_output`: `raw_negative_values`, `raw_min_radiance` and `clamped_to_zero`. The PNGs and the PSNR / SSIM do not change (the display transform already clamps at 0), and neither does the recurrence, which carries the unclamped log-domain output.
+- **Auto exposure keys on the first lit frame.** `--exposure auto` fixes one exposure for the whole sequence from the first frame whose 1-SPP input has a mean luminance above 1e-4 (each pixel capped at 1.0, so a single firefly does not count as light), so a black first frame no longer sets it. The PNGs and compare panels of the earlier, near-black frames are written after the exposure locks, with the same value (`exposure.locked_on_frame`, `exposure.deferred_frames`), and a sequence that is black throughout uses 1.0. A slow fade from black keys on the first frame above the threshold, however dim; give such shots a fixed `--exposure`.
+- **History resets carry a reason.** Every entry of `history_resets` in `report.json` is `cut` (a frame named in `--cut-frames`), `camera_change` (the camera switched on the timeline) or `gap` (the `blender_frames` in `meta.json` are not consecutive, as in 1, 3, 5, 7: a frame that does not follow its predecessor cannot reuse its history, so the history restarts at every gap).
+- **The MP4 comes from an explicit frame list.** `compare.mp4` is encoded from the `compare_XXXX.png` frames this run wrote, in sequence order, so files left over from an earlier run are never picked up and gaps in the frame numbers do not cut it short. If `ffmpeg` is missing or fails, `compare.gif` is written instead (up to 120 frames, 960 px wide).
+
+![An unseen open-air test scene: 1-SPP input and LuminaRT output at frame 16 of a 16-frame sequence](docs/unseen_scene.png)
+
+*Frame 16 of an unseen test scene (`tests/make_unseen_scene.py`: checker floor, a pure-black cube, a visible emissive panel, a chrome sphere, a gradient sky, an orbiting camera; 1 SPP, no cut, so 15 frames of history).*
+
+### Supported inputs and limitations
+
+- **Cycles passes, not video.** The input is the multi-layer EXR layout above; PNG or MP4 renders and other renderers' passes are not supported, and a scene without an active camera stops with an error that names the fix.
+- **Three static sizes.** 512x512, 1280x720 and 1920x1080. Frames of another size are rejected with the expected height x width and the available presets, never resized. `--res` renders at the preset size and reports an aspect-ratio change. At 1080p the ONNX Runtime session alone takes about 4.4 GB, so it does not fit next to a browser or a game on a 6 GB laptop GPU.
+- **Trained on 200 indoor rooms** of diffuse and glossy materials. Hair, foliage, volumes and fog, heavy glass and refraction, caustics and outdoor scenes are out of distribution, and so are scenes much larger than the 30-unit depth range the network saw (depth is clamped at 30 units). The generator hid its lights from the camera, so visible emissive surfaces are new to the network too.
+- **Measured on one unseen scene** (open air, a sky about 10x brighter than any training scene, 1 SPP, 256-SPP references). A single still goes from 18.03 dB / 0.559 to 26.47 dB / 0.746, and the 16-frame sequence from 17.93 dB / 0.540 to 26.46 dB / 0.856 (frames 1-8: 26.74 dB, frames 9-16: 26.19 dB; spatial-only 26.24 dB / 0.746). On the still, the emissive panel came out within 2% of the reference, but lit geometry is 12% and the sky 8% too bright in linear luminance (the 1-SPP input is unbiased), and the pure-black cube is lifted from 0.003 to about 0.07. One scene and one seed, not a benchmark.
+- **Long sequences.** The model was trained on 8 frames; the recurrence runs for as many as you give it. Nothing produced NaN or Inf, and the frames inspected (10 and 16) show no ghost trails, but the benefit of the history fades: on the test scene the PSNR advantage over spatial-only was +0.4 dB over frames 1-8 (best +0.8 dB at frame 3) and gone by frame 15, while SSIM stayed much higher (0.873 against 0.748 at frame 16). A cut at frame 9 (`--cut-frames 9`) brought frames 9-16 back to 26.61 dB, so for long shots a history reset every few frames trades temporal smoothness for PSNR. Mirror reflections stay soft, very dark objects get a faint halo and a moving floor texture wobbles slightly.
+- **The background never uses the history** (`--sky-history reset`, the default of `denoise_seq.py` and so of the bridge). Cycles writes zero motion vectors on the world background even while the camera moves, so with the plain engine behaviour a bright gradient sky was smeared more with every frame: PSNR fell from 26.5 to 22.9 dB over 16 frames, and the growth in error was entirely in the sky (`--sky-history keep` reproduces this). The reset gives those pixels a motion that leaves the frame; the engine's reprojection (border padding) then fills their history with the previous output's bottom-right corner pixel, a constant, and their disocclusion mask is 0. The network therefore gets a mask-0, spatial-denoising input that is close to, but not identical with, the cases it was trained on (frame 0 and disocclusions). On the 20 validation scenes, whose windows show a uniform sky, the reset scored 26.977 dB / 0.649 against 26.961 / 0.644 for the plain history, over both noise seeds (320 frames per setting, the headline protocol; on the seed-A frames alone, 160 frames, 26.971 / 0.649 against 26.957 / 0.644).
+- **The viewer and the headline numbers use the plain history.** `runtime/viewer.py` and `runtime/denoiser_engine.py --smoke` keep the plain engine history (the v2.0.0 behaviour), and the Results and Runtime performance numbers are for that path. The unseen-scene figures above were measured with `denoise_seq.py`, i.e. with the reset, except the 22.9 dB case, which is its `--sky-history keep` run. `runtime/denoise_seq.py`, and so `scripts/render_and_denoise.py`, defaults to `--sky-history reset` (the bridge has no switch for it; run `denoise_seq.py --sky-history keep` on `--keep-passes` output for the plain behaviour).
+- **Scripts and drivers do not run.** Blender is started with `--disable-autoexec` and opens the file without trusting it, so drivers with Python expressions and embedded scripts stay off, and an animation that relies on them can differ from the artist's viewport. `--allow-autoexec` switches them on; use it only for files you trust.
+- **Colour management and camera settings.** The network, the luminance weights and the PNG display transform assume Linear Rec.709, Blender's default working space. Blender 5 lets a file use another one (ACEScg, for example): the export records it as `working_space` in `meta.json` and `report.json` and warns when it is not Linear Rec.709, but it does not convert the passes. A pixel aspect other than 1:1 is reset to 1:1 with a warning. Freestyle being on (the scene's switch and the view layer's, which is on by default), or an orthographic or panoramic active camera (every training render used a perspective camera), is only warned about and left as it is.
+- **Hardware.** An NVIDIA GPU with the CUDA 12 stack for the denoiser; the Cycles export uses OptiX or CUDA (`--cpu-fallback` renders on the CPU).
+- **Not verified end to end on this hardware.** (1) The `ffmpeg` MP4 path: no `ffmpeg` is on this machine's PATH, so that code is covered only by unit tests with a stubbed `ffmpeg`; every real run wrote `compare.gif`. (2) A live 1080p bridge run: only its VRAM warning and the 1920x1080 size handed to Blender are tested, with a stand-in Blender. The 1080p graph itself was exported, parity-checked and benchmarked, but no 1080p frames went through `scripts/render_and_denoise.py` or `denoise_seq.py`. The same holds for 720p, whose graph was only run by the engine on 512x512 frames mirror-tiled up; the bridge and `denoise_seq.py` have so far only run with the 512x512 graph.
 
 ## Repository layout
 
@@ -186,8 +257,9 @@ src/warping.py           motion-vector warp and disocclusion mask
 src/losses.py            Noise2Noise losses (relative L2, L1, edge-aware terms, temporal)
 src/train.py             TBPTT training, accumulation, ACES + sRGB validation, checkpoints, TensorBoard
 src/export_onnx.py       static FP16 ONNX export, parity, latency and VRAM benchmarks
-runtime/                 ONNX Runtime engine (history, IOBinding, telemetry) and the ModernGL + ImGui viewer
-tests/                   98 tests (phases 2-5) and the mutation harness
+runtime/                 ONNX Runtime engine (history, IOBinding, telemetry), the ModernGL + ImGui viewer, and denoise_seq.py (EXR sequence denoiser)
+scripts/                 render_and_denoise.py (.blend -> denoised frames) and its Blender-side worker blender_export_passes.py
+tests/                   177 tests (phases 2-6), the unseen-scene builder for the Blender tests, and the mutation harness
 docs/                    images used by this README
 ```
 
@@ -203,10 +275,11 @@ docs/                    images used by this README
 
 **Future work (v3)**
 
-- Fuse the remaining pre- and post-processing outside the graph (demodulation, warp, mask, packing, remodulation) into custom CUDA / Triton kernels; it is now about 3 ms of the engine's 10.9 ms, mostly kernel-launch overhead.
+- Fuse the remaining pre- and post-processing outside the graph (demodulation, warp, mask, packing, remodulation) into custom CUDA / Triton kernels; it is now about 3 ms of the engine's 11.1 ms, mostly kernel-launch overhead.
 - Try the TensorRT execution provider.
 - A lighter U-Net with fewer full-resolution channels, which account for 52% of the multiply-accumulates.
 - Virtual-image motion vectors for mirror reflections.
+- Motion vectors for the world background from the camera rotation, so the sky could use its history again instead of being reset (see Use Your Own Blender Scene / EXRs), and an optional automatic history reset every few frames for long shots, where the PSNR benefit of the history fades after about 8 frames.
 - Evaluate on an independently generated scene family and with several training seeds.
 
 ## License

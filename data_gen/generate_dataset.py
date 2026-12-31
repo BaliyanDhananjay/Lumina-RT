@@ -46,11 +46,12 @@ def find_blender(explicit=None):
     return found[-1]
 
 
-def blender_command(blender, script, *script_args):
+def blender_command(blender, script, *script_args, flags=()):
     """Headless Blender running `script`. --factory-startup: the user's startup file, preferences and add-ons cannot change
     render settings (bounces per ray type, clamping, filter, colour management); --python-exit-code 1: an exception in
-    the script fails the process instead of exiting 0."""
-    return [blender, "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(script), "--",
+    the script fails the process instead of exiting 0. `flags`: further Blender options (scripts/render_and_denoise.py adds
+    --disable-autoexec), placed before --python."""
+    return [blender, "--background", "--factory-startup", *flags, "--python-exit-code", "1", "--python", str(script), "--",
             *map(str, script_args)]
 
 

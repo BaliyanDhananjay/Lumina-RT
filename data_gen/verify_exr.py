@@ -47,6 +47,31 @@ def load_exr_channels(path):
     return out
 
 
+# the per-channel names (layer prefix stripped) that load_exr() needs; a test checks that load_exr rejects each of them when it is missing
+REQUIRED_CHANNELS = ("Combined.R", "Combined.G", "Combined.B", "Depth.Z", "Normal.X", "Normal.Y", "Normal.Z",
+                     "Vector.X", "Vector.Y", "Vector.Z", "Vector.W", "Diffuse Color.R", "Diffuse Color.G", "Diffuse Color.B",
+                     "Glossy Color.R", "Glossy Color.G", "Glossy Color.B")
+
+
+def inspect_exr(path):
+    """(width, height, {short channel names}) of an EXR from its headers alone (no pixel is decoded, ~1 ms per file).
+
+    Raises ValueError when the parts disagree on the data window or the file cannot be read as OpenEXR."""
+    try:
+        parts = OpenEXR.File(str(path), header_only=True).parts
+    except Exception as exc:  # not an EXR, truncated, unreadable
+        raise ValueError(f"{os.path.basename(str(path))} cannot be read as an OpenEXR file ({exc})") from exc
+    names, sizes = set(), set()
+    for part in parts:
+        names.update(_strip_layer(ch.name) for ch in part.header["channels"])
+        lo, hi = part.header["dataWindow"]
+        sizes.add((int(hi[0] - lo[0] + 1), int(hi[1] - lo[1] + 1)))
+    if len(sizes) != 1:
+        raise ValueError(f"{os.path.basename(str(path))}: its parts have different sizes {sorted(sizes)}")
+    width, height = sizes.pop()
+    return width, height, names
+
+
 def load_exr(path):
     """Load a LuminaRT EXR into float32 arrays of shape (H, W, C).
 
