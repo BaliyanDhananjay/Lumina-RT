@@ -14,6 +14,7 @@ Output directory:
     denoised_XXXX.exr          linear 32-bit float RGB (remodulated radiance, ready for grading / compositing), clamped to >= 0.0: the
                                remodulation (exp(out) - 1) * albedo dips below zero in dark regions; the raw count / minimum are in report.json
     denoised_XXXX.png          ACES filmic + sRGB (train.display) at one exposure for the whole sequence
+    noisy_XXXX.png             the 1-SPP input at that very exposure (--save-noisy-png, off by default): the "before" of a before / after wipe
     compare_XXXX.png, compare.mp4 | compare.gif    side by side 1-SPP input | LuminaRT (--save-compare; MP4 needs ffmpeg on PATH,
                                otherwise, or when ffmpeg fails, a GIF of at most 120 frames and 960 px width is written)
     report.json                paths, resolution, graph / checkpoint metadata, working space, timings, VRAM, history resets (cut /
@@ -143,6 +144,8 @@ def parse_args(argv=None):
     ap.add_argument("--save-exr", action=argparse.BooleanOptionalAction, default=True, help="denoised_XXXX.exr (default on)")
     ap.add_argument("--save-png", action=argparse.BooleanOptionalAction, default=True, help="denoised_XXXX.png (default on)")
     ap.add_argument("--save-compare", action="store_true", help="side-by-side 1-SPP | LuminaRT PNGs and an MP4 (ffmpeg) or GIF")
+    ap.add_argument("--save-noisy-png", action="store_true", help="noisy_XXXX.png: the 1-SPP input at the same exposure as denoised_XXXX.png "
+                                                                  "(default off; the web UI's before / after wipe shows these)")
     ap.add_argument("--exposure", type=exposure_arg, default="auto",
                     help="PNG / comparison exposure: 'auto' = the geometric-mean luminance of the first denoised frame to 0.18 "
                          "(one value for the whole sequence, no flicker), or a multiplier such as 1.0 (as rendered)")
@@ -467,14 +470,25 @@ def side_by_side(left, right, titles, frame_label):
     h, w = left.shape[:2]
     bar = max(24, h // 24)
     canvas = Image.new("RGB", (2 * w, h + bar), (18, 18, 18))
-    canvas.paste(Image.fromarray(left), (0, bar))
-    canvas.paste(Image.fromarray(right), (w, bar))
     draw, font = ImageDraw.Draw(canvas), T._font(max(14, bar - 8))
     for x, title in ((8, titles[0]), (w + 8, titles[1])):
         draw.text((x, 3), title, fill=(235, 235, 235), font=font)
     tag = f"frame {frame_label}"
     draw.text((2 * w - 8 - draw.textlength(tag, font=font), 3), tag, fill=(160, 160, 160), font=font)
+    canvas.paste(Image.fromarray(left), (0, bar))     # the panels go on LAST: a title taller than its bar (the descenders at 1080p) must not touch their first rows
+    canvas.paste(Image.fromarray(right), (w, bar))
     return canvas
+
+
+def compare_panels(image, width, height):
+    """The two panels of a compare_XXXX.png of `width` x `height` frames -> (left, right) uint8 [height, width, 3] arrays: the inverse of side_by_side
+    (a title bar of image.height - height pixels on top, the 1-SPP input on the left, LuminaRT on the right). The web UI recovers the exposure-exact
+    'before' frame of older outputs (no noisy_XXXX.png) from it."""
+    arr = np.asarray(image.convert("RGB"))
+    bar = arr.shape[0] - height
+    if bar < 0 or arr.shape[1] != 2 * width:
+        raise InputError(f"a {image.width}x{image.height} image is not a compare panel of {width}x{height} frames")
+    return arr[bar:bar + height, :width].copy(), arr[bar:bar + height, width:2 * width].copy()
 
 
 def concat_list(names, fps):
@@ -609,7 +623,7 @@ def run(args, engine=None, log=print):
     cuts = resolve_cuts(args.cut_frames, info.labels)
     out = check_output_dir(args.output, allow_protected=args.allow_protected_output)
     planned = ["report.json"] + [f"denoised_{lab:04d}.{ext}" for lab in info.labels for ext in ("exr", "png")] + \
-        [f"compare_{lab:04d}.png" for lab in info.labels] + ["compare.mp4", "compare.gif"]
+        [f"noisy_{lab:04d}.png" for lab in info.labels] + [f"compare_{lab:04d}.png" for lab in info.labels] + ["compare.mp4", "compare.gif"]
     check_no_input_overwrite(out, planned, [*info.frames, *(r for r in info.refs if r), info.dir / "meta.json"])
     out.mkdir(parents=True, exist_ok=True)
 
@@ -650,26 +664,34 @@ def run(args, engine=None, log=print):
     expo = expo_frame = None
     deferred, late = [], []  # frames of a black start whose PNG / compare panel wait for the exposure to lock: (index, number, linear EXR)
     written = {"exr": 0, "png": 0, "compare": 0}
+    if args.save_noisy_png:
+        written["noisy_png"] = 0  # only with the flag: a default run's report.json keeps its keys
+    any_png = args.save_png or args.save_compare or args.save_noisy_png
     spill = out / ".spill"  # --no-save-exr: the linear frames of such a black start, deleted at the end
     step = max(1, info.n // 40)
 
     def show(label, lin, noisy, exposure):
-        """denoised_XXXX.png and compare_XXXX.png of one frame at the sequence's exposure (linear [3, H, W] tensors on the engine's device)."""
+        """denoised_XXXX.png, noisy_XXXX.png and compare_XXXX.png of one frame at the sequence's exposure (linear [3, H, W] tensors on the engine's device)."""
         shown = T._uint8(T.display(display_safe(lin)[0][None], exposure)[0])
         if args.save_png:
             write_png(out / f"denoised_{label:04d}.png", shown)
             written["png"] += 1
-        if args.save_compare:
-            image = side_by_side(T._uint8(T.display(display_safe(noisy)[0][None], exposure)[0]), shown, ("1-SPP input", "LuminaRT"), label)
-            image.save(out / f"compare_{label:04d}.png")
-            compare_names.append(f"compare_{label:04d}.png")
-            written["compare"] += 1
+        if args.save_noisy_png or args.save_compare:
+            shown_noisy = T._uint8(T.display(display_safe(noisy)[0][None], exposure)[0])
+            if args.save_noisy_png:
+                write_png(out / f"noisy_{label:04d}.png", shown_noisy)
+                written["noisy_png"] += 1
+            if args.save_compare:
+                image = side_by_side(shown_noisy, shown, ("1-SPP input", "LuminaRT"), label)
+                image.save(out / f"compare_{label:04d}.png")
+                compare_names.append(f"compare_{label:04d}.png")
+                written["compare"] += 1
 
     def show_late(exposure):
         """The black start's PNGs / compare panels, now that the exposure is locked: from their linear EXRs and a fresh decode of the input."""
         for t_late, label_late, path in deferred:
             lin = torch.from_numpy(read_exr_rgb(path)).permute(2, 0, 1).contiguous().to(engine.device)
-            noisy = sanitize_frame(D.load_frame(info.dir, info.meta, t_late, with_ref=False))[0].noisy.to(engine.device) if args.save_compare else None
+            noisy = sanitize_frame(D.load_frame(info.dir, info.meta, t_late, with_ref=False))[0].noisy.to(engine.device) if (args.save_compare or args.save_noisy_png) else None
             show(label_late, lin, noisy, exposure)
             late.append(label_late)
         deferred.clear()
@@ -735,7 +757,7 @@ def run(args, engine=None, log=print):
                     expo = torch.tensor(float(args.exposure), device=linear.device).view(1, 1, 1, 1)
                 elif mean_luminance(res.inputs.noisy) > LIT_LUMINANCE:
                     expo, expo_frame = T.exposure_from_reference(display_safe(linear)[0][None]), label
-            waiting = expo is None and (args.save_png or args.save_compare)  # a black start: its PNG / compare panel follow once the exposure locks
+            waiting = expo is None and any_png  # a black start: its PNG / compare panel follow once the exposure locks
             if args.save_exr or waiting:
                 arr = linear.permute(1, 2, 0).contiguous().cpu().numpy()
                 if args.save_exr:
@@ -750,7 +772,7 @@ def run(args, engine=None, log=print):
                     deferred.append((t, label, target))
             if expo is not None:
                 show_late(expo)
-                if args.save_png or args.save_compare:
+                if any_png:
                     show(label, linear, res.inputs.noisy, expo)
             if ref is not None:  # validation protocol (train.validate): exposure from the reference, ACES + sRGB, PSNR / SSIM
                 refg = ref.to(linear.device)[None]

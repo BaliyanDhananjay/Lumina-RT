@@ -101,7 +101,10 @@ def parse_args(argv=None):
     ap.add_argument("--cpu-fallback", action="store_true", help="render on the CPU when Cycles finds no OptiX / CUDA GPU (default: error)")
     ap.add_argument("--allow-autoexec", action="store_true", help="let the .blend run its own Python (drivers, scripts); off by default")
     ap.add_argument("--spatial-only", action="store_true", help="denoise every frame without history")
+    ap.add_argument("--sky-history", choices=("reset", "keep"), default="reset",
+                    help="world-background pixels: 'reset' (default) never reprojects them, 'keep' uses the history there too (see runtime/denoise_seq.py)")
     ap.add_argument("--save-compare", action="store_true", help="side-by-side 1-SPP | LuminaRT PNGs and an MP4 (ffmpeg) or GIF")
+    ap.add_argument("--save-noisy-png", action="store_true", help="also noisy_XXXX.png: the 1-SPP input at the exposure of the denoised PNGs (the web UI's wipe)")
     ap.add_argument("--exposure", type=S.exposure_arg, default="auto", help="exposure of the PNGs: 'auto' or a multiplier (default auto)")
     return ap.parse_args(argv)
 
@@ -351,8 +354,12 @@ def denoise_passes(args, out, work, cuts, log):
         cmd += ["--cut-frames", ",".join(map(str, cuts))]
     if args.spatial_only:
         cmd.append("--spatial-only")
+    if args.sky_history != "reset":
+        cmd += ["--sky-history", args.sky_history]
     if args.save_compare:
         cmd.append("--save-compare")
+    if args.save_noisy_png:
+        cmd.append("--save-noisy-png")
     cmd += ["--exposure", str(args.exposure)]
     log("phase B: LuminaRT denoising ...")
     t0 = time.perf_counter()

@@ -1135,6 +1135,38 @@ class TestDenoiseSeq(unittest.TestCase):
         manual = self.run_seq(seq, self.tmp / "out3", "--exposure", "2.0")       # a number is a number: nothing waits, nothing is deferred
         self.assertEqual((manual["exposure"]["value"], manual["exposure"]["locked_on_frame"], manual["exposure"]["deferred_frames"]), (2.0, None, []))
 
+    # ---- the web UI's 'before' frames ----
+    def test_the_noisy_png_is_the_exposure_exact_1_spp_input_and_only_written_on_request(self):
+        """--save-noisy-png: noisy_XXXX.png = the 1-SPP input at the very exposure of denoised_XXXX.png, identical to the input half of compare_XXXX.png
+        (compare_panels is the exact inverse of side_by_side); a default run writes none and its report keeps its keys; the black start of a shot waits for
+        the locked exposure like its other PNGs; on its own the flag writes only the input PNGs."""
+        from PIL import Image
+        frames, rotations = real_frames([0, 1, 2])
+        frames[0]["noisy"][:] = 0.0                                              # a black first frame: its noisy PNG is deferred like its denoised one
+        seq = write_sequence(self.tmp / "in", frames, meta={"camera_world_to_view": rotations})
+        with mock.patch.object(S.shutil, "which", return_value=None):
+            rep = self.run_seq(seq, self.tmp / "out", "--save-compare", "--save-noisy-png")
+        out, locked = self.tmp / "out", rep["exposure"]["value"]
+        self.assertEqual(rep["outputs"]["files_written"], {"exr": 3, "png": 3, "compare": 3, "noisy_png": 3})
+        for i in range(3):
+            noisy = load_png(out / f"noisy_{i:04d}.png")
+            left, right = panel_halves(out / f"compare_{i:04d}.png")
+            self.assertTrue(np.array_equal(noisy, left), f"noisy_{i:04d}.png is the input half of its compare panel")
+            self.assertLessEqual(max_diff(noisy, display_u8(load_exr(seq / f"frame_{i:04d}_seedA.exr")["noisy"], locked)), 1, f"frame {i}: the input at THE exposure")
+            with Image.open(out / f"compare_{i:04d}.png") as panel:
+                a, b = S.compare_panels(panel, 512, 512)
+            self.assertTrue(np.array_equal(a, noisy) and np.array_equal(b, load_png(out / f"denoised_{i:04d}.png")), f"compare_panels of frame {i}")
+        self.assertEqual(int(load_png(out / "noisy_0000.png").max()), 0)         # the black frame stays black
+        with self.assertRaises(S.InputError):
+            S.compare_panels(Image.new("RGB", (64, 40)), 512, 512)
+        plain = self.run_seq(seq, self.tmp / "plain")                            # the defaults: no noisy PNGs, the report keeps its keys
+        self.assertEqual(list((self.tmp / "plain").glob("noisy_*")), [])
+        self.assertEqual(plain["outputs"]["files_written"], {"exr": 3, "png": 3, "compare": 0})
+        only = self.run_seq(seq, self.tmp / "only", "--no-save-exr", "--no-save-png", "--save-noisy-png")
+        self.assertEqual(sorted(p.name for p in (self.tmp / "only").glob("*.png")), ["noisy_0000.png", "noisy_0001.png", "noisy_0002.png"])
+        self.assertEqual(only["outputs"]["files_written"], {"exr": 0, "png": 0, "compare": 0, "noisy_png": 3})
+        self.assertEqual([p.name for p in (self.tmp / "only").iterdir() if p.name.startswith(".")], [], "no spill folder is left behind")
+
     def test_when_every_frame_is_black_the_auto_exposure_falls_back_to_one(self):
         frames, rotations = real_frames([0, 1])
         for f in frames:
@@ -1529,6 +1561,27 @@ class TestBridgeHelpers(BridgeCase):
             with self.subTest(bad), self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()):
                 R.parse_args([*base, *bad])
             self.assertEqual(cm.exception.code, 2)
+
+    def test_the_sky_history_and_noisy_png_options_reach_the_denoiser_only_when_set(self):
+        base = ["--blend", str(self.blend), "--output", str(self.tmp / "o")]
+        defaults = R.parse_args(base)
+        self.assertEqual((defaults.sky_history, defaults.save_noisy_png), ("reset", False))
+        seen = []
+
+        def fake_run_logged(cmd, **kwargs):
+            seen.append(cmd)
+            return 0, []
+        with mock.patch.object(R, "run_logged", fake_run_logged):
+            R.denoise_passes(defaults, self.tmp / "o", self.tmp / "w", [], quiet)
+            R.denoise_passes(R.parse_args([*base, "--sky-history", "keep", "--save-noisy-png", "--save-compare"]), self.tmp / "o", self.tmp / "w", [], quiet)
+        plain, flagged = seen
+        self.assertNotIn("--sky-history", plain)                                 # the default command line of v3.0.x is unchanged
+        self.assertNotIn("--save-noisy-png", plain)
+        self.assertEqual(flagged[flagged.index("--sky-history") + 1], "keep")
+        self.assertIn("--save-noisy-png", flagged)
+        with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()):
+            R.parse_args([*base, "--sky-history", "maybe"])
+        self.assertEqual(cm.exception.code, 2)
 
     def test_run_logged_merges_stderr_keeps_a_tail_and_reports_the_return_code(self):
         code, tail = R.run_logged([sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr); sys.exit(3)"],
