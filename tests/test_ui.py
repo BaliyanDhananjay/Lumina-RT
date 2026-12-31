@@ -78,9 +78,10 @@ CONTRACT_IDS = ("dropzone file-input btn-demo btn-start btn-cancel btn-delete st
                 "wipe-handle timeline btn-play btn-prev btn-next fps-select speed-select loop-toggle zoom-1 zoom-2 zoom-4 frame-label health-panel report-warnings downloads "
                 "download-exrs download-pngs download-video download-report download-passes vram-warning autoexec-warning limits-banner setting-resolution setting-frames "
                 "setting-spp setting-seed setting-cuts setting-sky setting-spatial setting-keep-passes setting-autoexec job-name job-state error-box server-status").split()
-# what the redesigned page adds: the decorative canvases, the three views, the telemetry, the log drawer, the header toggle
-FX_IDS = ("bg-canvas fx-canvas holo-canvas holo-ambient fx-toggle fx-label jobbar main-stage view-landing view-processing view-results btn-return btn-new-job log-drawer log-toggle log-tail toast "
-          "hud-ring hud-ring-fg hud-percent hud-ring-sub hud-stage hud-frame hud-elapsed hud-eta hud-explain hud-report hud-note mode-blend mode-zip settings-panel").split()
+# what the redesigned page adds: the two decorative canvases, the three views, the telemetry strip, the log drawer, the settings drawer, the report / export panels, the limits sheet, the header toggle
+FX_IDS = ("bg-canvas holo-canvas fx-toggle fx-label jobbar main-stage view-landing view-processing view-results btn-return btn-new-job log-drawer log-toggle log-tail log-jump toast "
+          "hud-stage hud-frame hud-elapsed hud-eta hud-report hud-note mode-blend mode-zip settings-panel settings-toggle settings-body settings-sum run-row stage-wrap "
+          "btn-limits btn-limits-close btn-report btn-export btn-log panel-report panel-export report-sum job-meta").split()
 
 
 # --------------------------------------------------------------------------- #
@@ -2064,13 +2065,33 @@ class TestStaticAssets(UIMixin, unittest.TestCase):
         self.assertEqual([i for i in FX_IDS if ids.count(i) != 1], [], "the ids of the effect layers, the three views, the telemetry and the log drawer")
         views = dict(re.findall(r'<section id="(view-\w+)"[^>]*data-state="(\w+)"', self.html))
         self.assertEqual(views, {"view-landing": "active", "view-processing": "idle", "view-results": "idle"}, "the page starts on the landing view only")
-        for canvas in ("bg-canvas", "fx-canvas"):
+        for canvas in ("bg-canvas", "holo-canvas"):
             self.assertRegex(self.html, rf'<canvas id="{canvas}" class="fx-layer [^"]*" aria-hidden="true">', f"{canvas} is decoration: hidden from assistive technology")
+        self.assertEqual(re.findall(r'<canvas id="([\w-]+)" class="fx-layer', self.html), ["bg-canvas", "holo-canvas"], "two full-window layers, the backdrop and the figure, and no others")
         rule = re.search(r"\.fx-layer\s*\{([^}]*)\}", self.css)
         self.assertIsNotNone(rule)
         self.assertIn("pointer-events: none", rule.group(1), "the decorative canvases must never block a click")
-        for holo in ("holo-canvas", "holo-ambient"):
-            self.assertRegex(self.html, rf'<canvas id="{holo}" class="holo-canvas" role="img" aria-label="[^"]+">', f"{holo} describes itself")
+        for gone in ("fx-canvas", "holo-ambient", "holo-card", "holo-tags", "room prism", "pedestal", "geodesic sphere", "light rig"):
+            self.assertNotIn(gone, self.html.lower(), f"the boxed room hologram ({gone}) is gone: the figure fills the window behind the page")
+
+    def test_the_page_is_a_calm_monochrome_studio_tool_not_a_template(self):
+        """The visual contract of the redesign, so that it cannot drift back: obsidian and off-white with colour only where it means something, no pill badges, no boxed hologram, one
+        hairline drop area over an open window, the settings and the limits out of the way until they are asked for."""
+        bare = re.sub(r"/\*.*?\*/", "", self.css, flags=re.S).lower()
+        for colour in ("#09090b", "#f4f4f5", "#8e8e96", "#d99b38", "#d46572", "#52a37a"):
+            self.assertIn(colour, bare, f"the palette needs {colour}")
+        for neon in ("#38bdf8", "#818cf8", "#34d399", "#fbbf24", "#fb7185", "#05080f", "#0b1220"):
+            for name, source in (("styles.css", bare), ("app.js", self.js.lower()), ("index.html", self.html.lower())):
+                self.assertNotIn(neon, source, f"{name} still uses the old glow colour {neon}")
+        self.assertNotRegex(self.html, r'class="[^"]*\bpill', "no pill badges in the header or anywhere")
+        self.assertIn('<h1 id="h-hero">Denoise Cycles renders</h1>', self.html)
+        self.assertIn('id="settings-panel" class="settings" data-open="0"', self.html, "the settings are closed until they are asked for")
+        self.assertIn('<dialog id="limits-banner"', self.html, "the limits open as a sheet, not as an accordion on the page")
+        self.assertEqual(self.html.count("<footer"), 1)
+        self.assertIn("-apple-system", bare, "the system sans")
+        self.assertRegex(bare, r"font-variant-numeric:\s*tabular-nums", "numbers are tabular")
+        for gone in ("local studio", "honest limits", "lineargradient"):
+            self.assertNotIn(gone, self.html.lower(), f"the old template element {gone!r} is gone")
 
     def test_app_js_runs_every_effect_from_one_frame_loop_and_keeps_the_gpu_and_accessibility_guardrails(self):
         text, css = self.js_no_comments, self.css
@@ -2089,10 +2110,11 @@ class TestStaticAssets(UIMixin, unittest.TestCase):
         self.assertIn("FXC.ac.abort()", text)
         self.assertIn("window.addEventListener('pagehide', destroyFx", text)
         self.assertIn("@media (prefers-reduced-motion: reduce)", css)
-        self.assertRegex(css, r'body\[data-fx="minimal"\] \.glass[^{]*\{[^}]*backdrop-filter: none', "Minimal drops the blur")
+        self.assertIn('body[data-fx="minimal"]', css, "FX off has rules of its own")
         self.assertIn("document.body.dataset.busy = busy ? '1' : '0'", text, "the page tells its stylesheet that a job is running")
-        self.assertRegex(css, r'body\[data-busy="1"\] \.glass[^{]*\{[^}]*backdrop-filter: none', "no glass blur while a job runs: the GPU is the job's (the blur was 70% of the page's 3D-engine time)")
-        self.assertRegex(css, r"\.holo-card\.glass, \.studio\.glass \{[^}]*backdrop-filter: none", "the two big canvas cards need no blur")
+        self.assertRegex(css, r'body\[data-busy="1"\][^{]*\{[^}]*animation: none', "while a job runs the page stops its decorative pulses: the GPU is the job's")
+        bare = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+        self.assertEqual(re.findall(r"backdrop-filter\s*:\s*(?!none)[^;]*;", bare), [], "no surface blurs its backdrop: the blur was about 70% of the page's 3D-engine time")
 
     def test_the_hologram_and_the_telemetry_follow_the_jobs_real_state_stage_by_stage(self):
         text = self.js_no_comments
@@ -2106,8 +2128,10 @@ class TestStaticAssets(UIMixin, unittest.TestCase):
         self.assertIn("holoApply(null, { frac: frac })", text, "the uploaded fraction draws the scattered vertices together")
         self.assertIn("hudRender(null, { frac: frac, loaded: loaded, total: total, speed: speed })", text, "the ring shows the real bytes")
         hud = text[text.index("function hudRender("):text.index("function hudTick(")]
-        for needle in ("p.fraction", "p.eta_seconds", "job.queue_position", "fmtBytes(up.loaded)", "String(326.7 * (1 - frac))"):
+        for needle in ("p.eta_seconds", "job.queue_position", "fmtBytes(up.loaded)"):
             self.assertIn(needle, hud, f"the telemetry no longer reads {needle}")
+        self.assertIn("p.fraction", text[text.index("function renderProgress("):text.index("function resetLog(")], "the hairline bar reads the job's fraction")
+        self.assertIn("const arcEnd = ARC0 + TAU * CU.ring;", text, "the ring under the figure closes with the real byte fraction of the upload")
         self.assertIn("portalReject('Only .blend scenes and .zip EXR sequences are accepted (not '", text, "a wrong extension is refused on the portal")
         self.assertRegex(text, r"(?s)function uploadRefused\(message\) \{.*?showView\('landing'\);\s*portalReject\(message\);\s*\}", "a refused upload returns to the portal, which shakes")
 
@@ -2116,7 +2140,8 @@ class TestStaticAssets(UIMixin, unittest.TestCase):
         for cls in ("is-rejected", "is-over", "is-dragging", "has-file", "is-active", "is-indeterminate", "is-armed", "log-open", "has-log", "is-panning", "is-zoomed", "pixelated"):
             self.assertIn(cls, text, f"the script no longer uses .{cls}")
             self.assertRegex(css, rf"\.{cls}\b", f"no rule for .{cls}")
-        for key in ('.view[data-state="active"]', '.view[data-state="leaving"]', 'body[data-fx="minimal"]', 'body[data-view="processing"] .log-drawer', '.log-drawer[data-open="1"]', ".hud-ring.is-indeterminate"):
+        for key in ('.view[data-state="active"]', '.view[data-state="leaving"]', 'body[data-fx="minimal"]', '.log-drawer[data-open="1"]', ".progress.is-indeterminate", '.settings[data-open="1"]',
+                    'body:not([data-view="landing"]) .footer'):
             self.assertIn(key, css)
         for state in ("active", "leaving", "idle"):
             self.assertIn(f"'{state}'", text)
