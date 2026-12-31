@@ -78,6 +78,9 @@ CONTRACT_IDS = ("dropzone file-input btn-demo btn-start btn-cancel btn-delete st
                 "wipe-handle timeline btn-play btn-prev btn-next fps-select speed-select loop-toggle zoom-1 zoom-2 zoom-4 frame-label health-panel report-warnings downloads "
                 "download-exrs download-pngs download-video download-report download-passes vram-warning autoexec-warning limits-banner setting-resolution setting-frames "
                 "setting-spp setting-seed setting-cuts setting-sky setting-spatial setting-keep-passes setting-autoexec job-name job-state error-box server-status").split()
+# what the redesigned page adds: the decorative canvases, the three views, the telemetry, the log drawer, the header toggle
+FX_IDS = ("bg-canvas fx-canvas holo-canvas holo-ambient fx-toggle fx-label jobbar main-stage view-landing view-processing view-results btn-return btn-new-job log-drawer log-toggle log-tail toast "
+          "hud-ring hud-ring-fg hud-percent hud-ring-sub hud-stage hud-frame hud-elapsed hud-eta hud-explain hud-report hud-note mode-blend mode-zip settings-panel").split()
 
 
 # --------------------------------------------------------------------------- #
@@ -2055,6 +2058,74 @@ class TestStaticAssets(UIMixin, unittest.TestCase):
         self.assertEqual(css_problems(self.css), [])
         self.assertGreater(len(self.js.splitlines()), 100)
         self.assertGreater(len(self.css.splitlines()), 50)
+
+    def test_the_effect_layers_the_views_and_the_telemetry_exist_once_and_decorations_never_take_pointer_events(self):
+        ids = check_page(self.html)[1].ids
+        self.assertEqual([i for i in FX_IDS if ids.count(i) != 1], [], "the ids of the effect layers, the three views, the telemetry and the log drawer")
+        views = dict(re.findall(r'<section id="(view-\w+)"[^>]*data-state="(\w+)"', self.html))
+        self.assertEqual(views, {"view-landing": "active", "view-processing": "idle", "view-results": "idle"}, "the page starts on the landing view only")
+        for canvas in ("bg-canvas", "fx-canvas"):
+            self.assertRegex(self.html, rf'<canvas id="{canvas}" class="fx-layer [^"]*" aria-hidden="true">', f"{canvas} is decoration: hidden from assistive technology")
+        rule = re.search(r"\.fx-layer\s*\{([^}]*)\}", self.css)
+        self.assertIsNotNone(rule)
+        self.assertIn("pointer-events: none", rule.group(1), "the decorative canvases must never block a click")
+        for holo in ("holo-canvas", "holo-ambient"):
+            self.assertRegex(self.html, rf'<canvas id="{holo}" class="holo-canvas" role="img" aria-label="[^"]+">', f"{holo} describes itself")
+
+    def test_app_js_runs_every_effect_from_one_frame_loop_and_keeps_the_gpu_and_accessibility_guardrails(self):
+        text, css = self.js_no_comments, self.css
+        core = text[text.index("const FXC = "):text.index("function createBackdrop(")]
+        self.assertEqual(re.findall(r"requestAnimationFrame\(([\w.]*)\)", core), ["fxTick", "fxTick"], "one controller starts and continues the loop")
+        effects = text[text.index("function createBackdrop("):text.index("function isTypingTarget(")]
+        self.assertNotIn("requestAnimationFrame", effects, "the layers run no loops of their own")
+        self.assertNotIn("setInterval", effects, "no timer drives an effect: the hologram follows the real state of the job")
+        self.assertIn("return fxOn() ? (busy ? 30 : 60) : (busy ? 15 : 24);", text, "about 60 fps idle, about 30 while a job runs, less in Minimal")
+        self.assertIn("if (document.hidden) { return 0; }", text, "nothing is drawn in a hidden tab")
+        self.assertRegex(text, r"document\.addEventListener\('visibilitychange', function \(\) \{ if \(document\.hidden\) \{ fxStop\(\); \} else \{ fxKick\(\); \} \}")
+        self.assertIn("matchMedia('(prefers-reduced-motion: reduce)')", text)
+        self.assertIn("FXC.reduce && FXC.reduce.matches ? 'minimal' : 'on'", text, "reduced motion starts in Minimal")
+        self.assertIn("localStorage.setItem('luminart.fx'", text, "the FX choice is remembered")
+        self.assertGreaterEqual(text.count("FXC.ac.signal"), 4, "the listeners of the effects can all be removed at once")
+        self.assertIn("FXC.ac.abort()", text)
+        self.assertIn("window.addEventListener('pagehide', destroyFx", text)
+        self.assertIn("@media (prefers-reduced-motion: reduce)", css)
+        self.assertRegex(css, r'body\[data-fx="minimal"\] \.glass[^{]*\{[^}]*backdrop-filter: none', "Minimal drops the blur")
+        self.assertIn("document.body.dataset.busy = busy ? '1' : '0'", text, "the page tells its stylesheet that a job is running")
+        self.assertRegex(css, r'body\[data-busy="1"\] \.glass[^{]*\{[^}]*backdrop-filter: none', "no glass blur while a job runs: the GPU is the job's (the blur was 70% of the page's 3D-engine time)")
+        self.assertRegex(css, r"\.holo-card\.glass, \.studio\.glass \{[^}]*backdrop-filter: none", "the two big canvas cards need no blur")
+
+    def test_the_hologram_and_the_telemetry_follow_the_jobs_real_state_stage_by_stage(self):
+        text = self.js_no_comments
+        apply = text[text.index("function holoApply("):text.index("function completeJob(")]
+        for needle in ("up.frac", "job.state === 'queued'", "job.state === 'failed'", "job.state === 'cancelled'", "job.state === 'done'", "job.stage === 'preparing'", "job.stage === 'rendering'",
+                       "t.build = frac", "job.stage === 'denoising'", "t.scanMode = 'sweep'", "t.scan = frac", "job.stage === 'packaging'", "p.fraction"):
+            self.assertIn(needle, apply, f"holoApply no longer reads {needle}: the hologram would stop following the job")
+        render = text[text.index("function renderJob("):text.index("function renderStepper(")]
+        for call in ("hudRender(job, null)", "holoApply(job, null)", "hudNote(job)", "showView('processing')"):
+            self.assertIn(call, render)
+        self.assertIn("holoApply(null, { frac: frac })", text, "the uploaded fraction draws the scattered vertices together")
+        self.assertIn("hudRender(null, { frac: frac, loaded: loaded, total: total, speed: speed })", text, "the ring shows the real bytes")
+        hud = text[text.index("function hudRender("):text.index("function hudTick(")]
+        for needle in ("p.fraction", "p.eta_seconds", "job.queue_position", "fmtBytes(up.loaded)", "String(326.7 * (1 - frac))"):
+            self.assertIn(needle, hud, f"the telemetry no longer reads {needle}")
+        self.assertIn("portalReject('Only .blend scenes and .zip EXR sequences are accepted (not '", text, "a wrong extension is refused on the portal")
+        self.assertRegex(text, r"(?s)function uploadRefused\(message\) \{.*?showView\('landing'\);\s*portalReject\(message\);\s*\}", "a refused upload returns to the portal, which shakes")
+
+    def test_every_state_class_and_attribute_the_script_switches_has_a_rule_in_the_stylesheet(self):
+        text, css = self.js_no_comments, self.css
+        for cls in ("is-rejected", "is-over", "is-dragging", "has-file", "is-active", "is-indeterminate", "is-armed", "log-open", "has-log", "is-panning", "is-zoomed", "pixelated"):
+            self.assertIn(cls, text, f"the script no longer uses .{cls}")
+            self.assertRegex(css, rf"\.{cls}\b", f"no rule for .{cls}")
+        for key in ('.view[data-state="active"]', '.view[data-state="leaving"]', 'body[data-fx="minimal"]', 'body[data-view="processing"] .log-drawer', '.log-drawer[data-open="1"]', ".hud-ring.is-indeterminate"):
+            self.assertIn(key, css)
+        for state in ("active", "leaving", "idle"):
+            self.assertIn(f"'{state}'", text)
+
+    def test_every_dollar_lookup_of_the_script_finds_its_element_in_the_page(self):
+        page_ids = set(check_page(self.html)[1].ids)
+        looked_up = set(re.findall(r"\$\(\s*['\"]([\w-]+)['\"]\s*\)", self.js_no_comments))
+        self.assertGreater(len(looked_up), 60)
+        self.assertEqual(sorted(looked_up - page_ids), [], "$('id') lookups that index.html cannot answer (a null that would throw at run time)")
 
     def test_the_real_server_serves_the_real_assets_with_the_token_substituted(self):
         ui = self.make_ui(static=False)                                      # no fixture page: the files of runtime/web_static

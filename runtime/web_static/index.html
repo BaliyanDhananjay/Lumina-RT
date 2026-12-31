@@ -10,133 +10,168 @@
 <link rel="stylesheet" href="/static/styles.css">
 <script src="/static/app.js" defer></script>
 </head>
-<body>
+<body data-view="landing" data-fx="on">
+
+<!-- decorative layers: no pointer events, hidden from assistive technology; the page works without them -->
+<canvas id="bg-canvas" class="fx-layer fx-back" aria-hidden="true"></canvas>
+<canvas id="fx-canvas" class="fx-layer fx-front" aria-hidden="true"></canvas>
+
 <header class="topbar">
   <div class="brand">
-    <span class="logo" aria-hidden="true"></span>
+    <svg class="logo" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+      <defs>
+        <linearGradient id="logo-grad" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#38bdf8"/>
+          <stop offset="1" stop-color="#818cf8"/>
+        </linearGradient>
+      </defs>
+      <rect width="32" height="32" rx="9" fill="url(#logo-grad)"/>
+      <g fill="none" stroke="#05080f" stroke-linecap="round">
+        <circle cx="16" cy="13" r="6.5" stroke-opacity="0.8" stroke-width="1.6"/>
+        <ellipse cx="16" cy="13" rx="6.5" ry="2.4" stroke-opacity="0.55" stroke-width="1.2"/>
+        <path d="M16 6.5v13" stroke-opacity="0.55" stroke-width="1.2"/>
+        <path d="M8.5 24.5h15" stroke-opacity="0.8" stroke-width="2.2"/>
+      </g>
+    </svg>
     <span class="brand-name">LuminaRT</span>
     <span class="brand-sub">local studio</span>
     <span class="pill pill-version">v3.1</span>
   </div>
-  <div id="server-status" class="pill pill-status is-checking" role="status" aria-live="polite" title="Connecting to the local LuminaRT server">connecting...</div>
+  <div class="top-actions">
+    <button id="fx-toggle" class="fx-toggle" type="button" aria-pressed="true" title="Background and hologram effects: on. Click for minimal (fewer particles, slower motion, no blur).">
+      <span class="fx-dot" aria-hidden="true"></span><span id="fx-label">FX: On</span>
+    </button>
+    <div id="server-status" class="pill pill-status is-checking" role="status" aria-live="polite" title="Connecting to the local LuminaRT server">connecting...</div>
+  </div>
 </header>
 
-<main class="layout">
-  <aside class="sidebar" aria-label="Job setup">
+<!-- the job in view: name and state, shown while a job is uploading, running or finished -->
+<div id="jobbar" class="jobbar" hidden>
+  <span id="job-state" class="pill pill-state">idle</span>
+  <span id="job-name" class="job-name" title="">No job yet</span>
+  <span id="job-meta" class="job-meta"></span>
+</div>
 
-    <section class="card" aria-labelledby="h-input">
-      <h2 id="h-input"><span class="step-no">1</span> Input</h2>
-      <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Choose or drop a .blend scene or an EXR sequence .zip">
-        <div class="dz-icon" aria-hidden="true"></div>
+<main id="main-stage" class="main-stage">
+
+  <!-- ====================================================================== landing: the portal, the settings, an ambient hologram -->
+  <section id="view-landing" class="view view-landing" data-state="active" aria-labelledby="h-hero">
+    <div class="hero-left">
+      <div class="hero-copy">
+        <h1 id="h-hero">Clean up 1-SPP renders, locally.</h1>
+        <p class="hero-sub">Drop a Cycles scene or a zip of EXR passes. LuminaRT denoises it on your GPU, then you wipe, scrub and play the 1-SPP input against the result.</p>
+      </div>
+
+      <div id="dropzone" class="portal" tabindex="0" role="button" aria-label="Choose or drop a .blend scene or an EXR sequence .zip">
+        <span class="br br-tl" aria-hidden="true"></span><span class="br br-tr" aria-hidden="true"></span>
+        <span class="br br-bl" aria-hidden="true"></span><span class="br br-br" aria-hidden="true"></span>
+        <span class="portal-sheen" aria-hidden="true"></span>
+        <div class="portal-core" aria-hidden="true">
+          <span class="portal-ring portal-ring-a"></span>
+          <span class="portal-ring portal-ring-b"></span>
+          <span class="dz-icon"></span>
+        </div>
         <div class="dz-title">Drop a <strong>.blend</strong> scene or an <strong>EXR .zip</strong></div>
         <div class="dz-sub">or click to browse &middot; Cycles scenes and multi-layer EXR sequences only</div>
       </div>
       <input id="file-input" type="file" accept=".blend,.zip" hidden>
+
+      <div class="mode-pills" role="group" aria-label="Input mode">
+        <button id="mode-blend" class="mode-pill" type="button" title="Choose a Blender scene (.blend)">.blend scene</button>
+        <button id="mode-zip" class="mode-pill" type="button" title="Choose a zip of multi-layer EXR frames (frame_XXXX_seedA.exr + meta.json)">EXR .zip</button>
+        <button id="btn-demo" class="mode-pill mode-demo" type="button" disabled>Load Demo</button>
+      </div>
       <div id="file-chip" class="chip" hidden>
         <span id="file-kind" class="chip-kind"></span>
         <span id="file-name" class="chip-name"></span>
         <span id="file-size" class="chip-size"></span>
         <button id="btn-clear-file" class="icon-btn" type="button" aria-label="Remove the chosen file" title="Remove">&times;</button>
       </div>
-      <div class="or-row"><span>or</span></div>
-      <button id="btn-demo" class="btn btn-ghost btn-wide" type="button" disabled>Instant demo</button>
       <p id="demo-hint" class="hint">Opens a finished 10 s test shot in under a second: scrub, wipe, play, read the report.</p>
-    </section>
 
-    <section class="card" aria-labelledby="h-settings">
-      <h2 id="h-settings"><span class="step-no">2</span> Job settings</h2>
-
-      <label class="field" for="setting-resolution">
-        <span class="field-label">Resolution</span>
-        <select id="setting-resolution">
-          <option value="auto" disabled>Auto (from the frames)</option>
-          <option value="512" selected>512 x 512 &middot; ~0.81 GB &middot; ~90 FPS</option>
-          <option value="720p">720p &middot; ~1.72 GB &middot; ~31 FPS</option>
-          <option value="1080p">1080p &middot; ~4.4 GB &middot; ~16 FPS</option>
-        </select>
-      </label>
-      <div id="vram-warning" class="notice notice-warn" role="note" hidden></div>
-
-      <div class="row">
-        <label class="field" for="setting-frames">
-          <span class="field-label">Frames</span>
-          <input id="setting-frames" type="text" inputmode="numeric" placeholder="scene range" autocomplete="off" spellcheck="false">
-          <small class="field-error" data-error-for="frames"></small>
-        </label>
-        <label class="field" for="setting-cuts">
-          <span class="field-label">Cut frames</span>
-          <input id="setting-cuts" type="text" placeholder="e.g. 1, 161" autocomplete="off" spellcheck="false">
-          <small class="field-error" data-error-for="cuts"></small>
-        </label>
-      </div>
-
-      <div class="row">
-        <label class="field" for="setting-spp">
-          <span class="field-label">SPP</span>
-          <input id="setting-spp" type="number" min="1" max="4096" step="1" value="1">
-          <small class="field-error" data-error-for="spp"></small>
-        </label>
-        <label class="field" for="setting-seed">
-          <span class="field-label">Seed</span>
-          <input id="setting-seed" type="number" min="0" step="1" value="42">
-          <small class="field-error" data-error-for="seed"></small>
-        </label>
-      </div>
-
-      <label class="field" for="setting-sky">
-        <span class="field-label">Sky history</span>
-        <select id="setting-sky">
-          <option value="reset" selected>reset (recommended)</option>
-          <option value="keep">keep</option>
-        </select>
-        <small class="hint">Cycles writes zero motion vectors on the world background, so a moving camera smears a gradient sky. <em>reset</em> never reuses the history there.</small>
-      </label>
-
-      <label class="check" for="setting-spatial">
-        <input id="setting-spatial" type="checkbox">
-        <span><strong>Spatial-only</strong> <span class="muted">&middot; every frame without history (no temporal smoothing)</span></span>
-      </label>
-
-      <details class="advanced">
-        <summary>Advanced / safety</summary>
-        <label class="check" for="setting-keep-passes">
-          <input id="setting-keep-passes" type="checkbox">
-          <span><strong>Keep passes</strong> <span class="muted">&middot; offer the pass EXRs + meta.json as a download</span></span>
-        </label>
-        <label class="check" for="setting-autoexec">
-          <input id="setting-autoexec" type="checkbox">
-          <span><strong>Allow scene scripts (autoexec)</strong></span>
-        </label>
-        <div id="autoexec-warning" class="notice notice-danger" role="note">
-          <strong>Caution.</strong> Off by default. When checked, Blender runs the Python drivers and scripts embedded in the .blend, which is arbitrary code. Enable it only for files you trust.
+      <details id="settings-panel" class="settings glass" open>
+        <summary>Job settings <span class="settings-sum muted">applied when you drop a file</span></summary>
+        <div class="settings-grid">
+          <label class="field f-res" for="setting-resolution">
+            <span class="field-label">Resolution</span>
+            <select id="setting-resolution">
+              <option value="auto" disabled>Auto (from the frames)</option>
+              <option value="512" selected>512 x 512 &middot; ~0.81 GB &middot; ~90 FPS</option>
+              <option value="720p">720p &middot; ~1.72 GB &middot; ~31 FPS</option>
+              <option value="1080p">1080p &middot; ~4.4 GB &middot; ~16 FPS</option>
+            </select>
+          </label>
+          <label class="field" for="setting-frames">
+            <span class="field-label">Frames</span>
+            <input id="setting-frames" type="text" inputmode="numeric" placeholder="scene range" autocomplete="off" spellcheck="false">
+            <small class="field-error" data-error-for="frames"></small>
+          </label>
+          <label class="field" for="setting-cuts">
+            <span class="field-label">Cut frames</span>
+            <input id="setting-cuts" type="text" placeholder="e.g. 1, 161" autocomplete="off" spellcheck="false">
+            <small class="field-error" data-error-for="cuts"></small>
+          </label>
+          <label class="field" for="setting-spp">
+            <span class="field-label">SPP</span>
+            <input id="setting-spp" type="number" min="1" max="4096" step="1" value="1">
+            <small class="field-error" data-error-for="spp"></small>
+          </label>
+          <label class="field" for="setting-seed">
+            <span class="field-label">Seed</span>
+            <input id="setting-seed" type="number" min="0" step="1" value="42">
+            <small class="field-error" data-error-for="seed"></small>
+          </label>
+          <label class="field" for="setting-sky" title="Cycles writes zero motion vectors on the world background, so a moving camera smears a gradient sky. reset never reuses the history there.">
+            <span class="field-label">Sky history</span>
+            <select id="setting-sky">
+              <option value="reset" selected>reset (recommended)</option>
+              <option value="keep">keep</option>
+            </select>
+          </label>
+        </div>
+        <div id="vram-warning" class="notice notice-warn" role="note" hidden></div>
+        <div class="settings-checks">
+          <label class="check" for="setting-spatial" title="Every frame without history: no temporal smoothing">
+            <input id="setting-spatial" type="checkbox">
+            <span><strong>Spatial-only</strong> <span class="muted">&middot; no history</span></span>
+          </label>
+          <details class="advanced">
+            <summary>Advanced / safety</summary>
+            <label class="check" for="setting-keep-passes">
+              <input id="setting-keep-passes" type="checkbox">
+              <span><strong>Keep passes</strong> <span class="muted">&middot; offer the pass EXRs + meta.json as a download</span></span>
+            </label>
+            <label class="check" for="setting-autoexec">
+              <input id="setting-autoexec" type="checkbox">
+              <span><strong>Allow scene scripts (autoexec)</strong></span>
+            </label>
+            <div id="autoexec-warning" class="notice notice-danger" role="note">
+              <strong>Caution.</strong> Off by default. When checked, Blender runs the Python drivers and scripts embedded in the .blend, which is arbitrary code. Enable it only for files you trust.
+            </div>
+          </details>
         </div>
       </details>
-    </section>
 
-    <section class="card" aria-labelledby="h-run">
-      <h2 id="h-run"><span class="step-no">3</span> Run</h2>
-      <div class="actions">
+      <div class="run-row">
         <button id="btn-start" class="btn btn-primary" type="button" disabled>Denoise</button>
-        <button id="btn-cancel" class="btn btn-danger" type="button" hidden>Cancel job</button>
-        <button id="btn-delete" class="btn btn-ghost" type="button" hidden>Delete job &amp; temp files</button>
+        <p id="start-hint" class="hint">Choose a file to begin.</p>
       </div>
-      <p id="start-hint" class="hint">Choose a file to begin.</p>
       <div id="error-box" class="notice notice-danger" role="alert" hidden></div>
-    </section>
+    </div>
 
-  </aside>
-
-  <section class="content" aria-label="Results">
-
-    <section class="card studio" aria-labelledby="h-studio">
-      <div class="studio-head">
-        <h2 id="h-studio">Studio</h2>
-        <div class="studio-job">
-          <span id="job-name" class="job-name" title="">No job yet</span>
-          <span id="job-state" class="pill pill-state">idle</span>
-        </div>
+    <div class="hero-right">
+      <div class="holo-card holo-ambient glass">
+        <canvas id="holo-ambient" class="holo-canvas" role="img" aria-label="A slowly turning wireframe of a test scene: a room, a pedestal and a geodesic sphere"></canvas>
+        <ul class="holo-tags" aria-hidden="true"><li>room prism</li><li>pedestal</li><li>geodesic sphere</li><li>light rig</li></ul>
       </div>
+      <p class="capabilities">Cycles <code>.blend</code> or multi-layer EXR sequences &middot; 512x512, 720p and 1080p static graphs &middot; trained on 200 indoor rooms &middot; every byte stays on this machine</p>
+    </div>
+  </section>
 
+  <!-- ====================================================================== processing: the hologram builds with the real job -->
+  <section id="view-processing" class="view view-processing" data-state="idle" hidden aria-label="Job in progress">
+    <div class="holo-card holo-live glass">
+      <canvas id="holo-canvas" class="holo-canvas" role="img" aria-label="A 3D wireframe of the scene that assembles stage by stage while the job runs"></canvas>
       <ol id="stage-stepper" class="stepper" aria-label="Job stages">
         <li data-stage="uploading"><span class="dot"></span><span class="label">Uploading</span></li>
         <li data-stage="preparing"><span class="dot"></span><span class="label">Preparing</span></li>
@@ -145,19 +180,46 @@
         <li data-stage="packaging"><span class="dot"></span><span class="label">Packaging</span></li>
         <li data-stage="done"><span class="dot"></span><span class="label">Done</span></li>
       </ol>
+    </div>
+    <aside class="hud glass" aria-label="Job telemetry">
+      <div class="hud-top">
+        <div id="hud-ring" class="hud-ring" data-tone="ok">
+          <svg viewBox="0 0 120 120" aria-hidden="true" focusable="false">
+            <circle class="ring-track" cx="60" cy="60" r="52"/>
+            <circle id="hud-ring-fg" class="ring-fg" cx="60" cy="60" r="52" stroke-dasharray="326.7" stroke-dashoffset="326.7"/>
+          </svg>
+          <div class="hud-ring-label"><span id="hud-percent" class="hud-percent">0%</span><span id="hud-ring-sub" class="hud-ring-sub">uploading</span></div>
+        </div>
+        <dl class="hud-stats">
+          <div><dt>Stage</dt><dd id="hud-stage">Uploading</dd></div>
+          <div><dt>Frame</dt><dd id="hud-frame">- / -</dd></div>
+          <div><dt>Elapsed</dt><dd id="hud-elapsed">0s</dd></div>
+          <div><dt>ETA</dt><dd id="hud-eta">-</dd></div>
+        </dl>
+      </div>
       <div class="progress-row">
         <div id="progress-bar" class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Job progress">
           <div class="progress-fill"></div>
         </div>
         <div id="progress-text" class="progress-text">&nbsp;</div>
       </div>
-
-      <div id="studio-empty" class="empty">
-        <div class="empty-art" aria-hidden="true"></div>
-        <p><strong>Drop a .blend or an EXR .zip</strong>, or try the <em>Instant demo</em>.</p>
-        <p class="muted">Results appear here: a 1-SPP / LuminaRT split-wipe you can scrub and play at 12 or 24 fps.</p>
+      <p id="hud-explain" class="hud-explain"></p>
+      <div id="hud-report" class="hud-report" hidden></div>
+      <p id="hud-note" class="hud-note" hidden></p>
+      <div class="hud-actions">
+        <button id="btn-cancel" class="btn btn-danger" type="button" hidden>Cancel job</button>
+        <button id="btn-return" class="btn btn-primary" type="button" hidden>Return / upload another</button>
       </div>
+    </aside>
+  </section>
 
+  <!-- ====================================================================== results: the wipe studio, the health report, the downloads -->
+  <section id="view-results" class="view view-results" data-state="idle" hidden aria-label="Results">
+    <div class="studio glass">
+      <div id="studio-empty" class="empty" hidden>
+        <p><strong>No frames to show for this job.</strong></p>
+        <p class="muted">The report and the downloads are on the right.</p>
+      </div>
       <div id="studio-main" hidden>
         <div id="viewer" class="viewer" tabindex="-1" aria-label="Before and after viewer">
           <div class="stage">
@@ -165,7 +227,7 @@
             <canvas id="viewer-canvas-noisy" class="layer layer-noisy" aria-label="1-SPP input"></canvas>
           </div>
           <div class="wipe-label wipe-label-left">1-SPP Noisy</div>
-          <div class="wipe-label wipe-label-right">LuminaRT</div>
+          <div class="wipe-label wipe-label-right">LuminaRT v3.0.1</div>
           <div id="wipe-handle" class="wipe-handle" tabindex="0" role="slider" aria-label="Wipe position" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
             <span class="wipe-knob" aria-hidden="true"></span>
           </div>
@@ -212,16 +274,10 @@
           <span class="legend-hint muted">Space play &middot; Left / Right step (Shift: 10) &middot; Home / End &middot; 1 2 4 zoom &middot; L loop</span>
         </div>
       </div>
-    </section>
+    </div>
 
-    <div class="two-col">
-      <section class="card" aria-labelledby="h-health">
-        <h2 id="h-health">Health report</h2>
-        <div id="health-panel" class="health"><p class="muted">The run's report.json appears here.</p></div>
-        <ul id="report-warnings" class="warn-list" hidden></ul>
-      </section>
-
-      <section class="card" aria-labelledby="h-downloads">
+    <div class="side">
+      <section class="card glass" aria-labelledby="h-downloads">
         <h2 id="h-downloads">Downloads</h2>
         <div id="downloads" class="downloads">
           <a id="download-exrs" class="btn btn-ghost" rel="noopener" hidden>Denoised EXRs (.zip)</a>
@@ -232,26 +288,39 @@
           <p id="downloads-empty" class="muted">Downloads appear when a job is done.</p>
           <p id="video-hint" class="hint" hidden>No video: install ffmpeg for MP4 (a GIF is written for up to 120 frames). Playback in the studio needs neither.</p>
         </div>
+        <div class="job-actions">
+          <button id="btn-new-job" class="btn btn-primary" type="button">New job</button>
+          <button id="btn-delete" class="btn btn-ghost" type="button" hidden>Delete job &amp; temp files</button>
+        </div>
+      </section>
+      <section class="card glass" aria-labelledby="h-health">
+        <h2 id="h-health">Health report</h2>
+        <div id="health-panel" class="health"><p class="muted">The run's report.json appears here.</p></div>
+        <ul id="report-warnings" class="warn-list" hidden></ul>
       </section>
     </div>
-
-    <section class="card" aria-labelledby="h-log">
-      <div class="log-head">
-        <h2 id="h-log">Log</h2>
-        <button id="log-jump" class="btn btn-ghost btn-tiny" type="button" hidden>jump to latest</button>
-      </div>
-      <pre id="log" class="terminal" tabindex="0" aria-live="off" aria-label="Job log"></pre>
-    </section>
-
-    <details id="limits-banner" class="limits" open>
-      <summary>Honest limits</summary>
-      <p><strong>Inputs.</strong> Cycles <code>.blend</code> scenes or multi-layer EXR sequences (<code>.zip</code>) only: no raw MP4 / PNG video. Static sizes: 512x512, 1280x720 and 1920x1080.</p>
-      <p><strong>The model.</strong> Trained on 200 indoor Linear Rec.709 rooms. Expect soft, curved mirror reflections, thin 1-SPP wires smearing, wall blotching, a lag of about 2-3 frames after lighting changes, and dark objects lifted when they are out of distribution.</p>
-      <p><strong>Highlights.</strong> The v3.0.1 stability guard bounds a persistent very bright highlight, but a dark cap or a green fringe around it can still appear: that comes from the recurrent state, not from the guard, and is a training target for the next model.</p>
-    </details>
   </section>
 </main>
 
-<footer class="footer muted">LuminaRT runs locally: nothing leaves this machine. <span id="footer-info"></span></footer>
+<!-- the log of the job: a slim bar at the bottom (the last line), a drawer when opened -->
+<aside id="log-drawer" class="log-drawer glass" data-open="0" hidden>
+  <div class="log-bar">
+    <button id="log-toggle" class="log-toggle" type="button" aria-expanded="false" aria-controls="log"><span class="log-caret" aria-hidden="true"></span><span class="log-title">Log</span><span id="log-tail" class="log-tail"></span></button>
+    <button id="log-jump" class="btn btn-ghost btn-tiny" type="button" hidden>jump to latest</button>
+  </div>
+  <pre id="log" class="terminal" tabindex="0" aria-live="off" aria-label="Job log"></pre>
+</aside>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<footer class="footer">
+  <details id="limits-banner" class="limits" open>
+    <summary>Honest limits</summary>
+    <p><strong>Inputs.</strong> Cycles <code>.blend</code> scenes or multi-layer EXR sequences (<code>.zip</code>) only: no raw MP4 / PNG video. Static sizes: 512x512, 1280x720 and 1920x1080.</p>
+    <p><strong>The model.</strong> Trained on 200 procedural indoor Linear Rec.709 rooms. Expect soft, curved mirror reflections, thin 1-SPP wires smearing, plaster-like mottling on walls, a lag of about 2-3 frames after lighting changes, and dark objects lifted when they are out of distribution.</p>
+    <p><strong>Highlights.</strong> The v3.0.1 stability guard bounds a persistent very bright highlight, but a dark cap or a green fringe around it (frame 240 of the demo shot) can still appear: that comes from the recurrent state, not from the guard, and is a training target for the next model.</p>
+  </details>
+  <p class="footer-line muted">LuminaRT runs locally: nothing leaves this machine. <span id="footer-info"></span></p>
+</footer>
 </body>
 </html>
