@@ -1,7 +1,8 @@
 """Phase 2 checkpoint tests: model, warping, dataset, view-space normals, augmentation invariance, losses, end-to-end.
 
 Usage (from the project root):  RT\\Scripts\\python.exe tests\\test_phase2.py
-Needs the rendered dataset (with camera matrices in meta.json) and a CUDA GPU for the FP16 tests.
+Needs the rendered dataset (with camera matrices in meta.json) and a CUDA GPU for the FP16 tests; the tests that read dataset/ are skipped
+(with the reason) in a code-only clone that does not have it.
 """
 import functools
 import sys
@@ -24,6 +25,9 @@ from verify_exr import DEPTH_FAR, load_exr, load_noisy  # noqa: E402
 from warping import blender_vector_to_flow, disocclusion_mask, in_bounds, reproject, warp, warp_blender  # noqa: E402
 
 CFG = yaml.safe_load((ROOT / "configs" / "default.yaml").read_text())
+DATASET_DIR = ROOT / CFG["data"]["dataset_dir"]  # an absolute dataset_dir in the config is kept as it is
+HAVE_DATASET = all(any((DATASET_DIR / split).glob("seq_*")) for split in ("train", "val"))
+NEED_DATASET = "needs the rendered dataset/ (train/ and val/ sequences, see data_gen/generate_dataset.py)"
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 F_PX = 512 * 28.0 / 36.0  # Blender: 28 mm lens on a 36 mm sensor fitted to the 512 px side
 OPS = [(h, v, r) for h in (False, True) for v in (False, True) for r in range(4)]  # every flip / rotation combination
@@ -178,6 +182,7 @@ class TestWarping(unittest.TestCase):
         self.assertLess(float((out[..., 3:, :-2] - x[..., :-3, 2:]).abs().max()), 1e-5)  # out[y, x] = x[y - 3, x + 2]
         self.assertTrue(torch.equal(out, warp(x, blender_vector_to_flow(v))))
 
+    @unittest.skipUnless(HAVE_DATASET, NEED_DATASET)
     def test_real_frames_beat_no_warp(self):
         s = val_seq(0)
         ratios = []
@@ -192,6 +197,7 @@ class TestWarping(unittest.TestCase):
         self.assertLess(np.median(ratios), 0.3)
         self.assertLess(max(ratios), 0.5)
 
+    @unittest.skipUnless(HAVE_DATASET, NEED_DATASET)
     def test_mask_is_high_on_static_geometry_and_low_on_a_disocclusion(self):
         for i in (0, 12):
             s = val_seq(i)
@@ -215,6 +221,7 @@ class TestWarping(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
+@unittest.skipUnless(HAVE_DATASET, NEED_DATASET)
 class TestDataset(unittest.TestCase):
     def test_item_shapes_and_values(self):
         s = val_seq(0)
@@ -302,6 +309,7 @@ class TestDataset(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
+@unittest.skipUnless(HAVE_DATASET, NEED_DATASET)
 class TestAugmentation(unittest.TestCase):
     def test_flow_rules_are_exact_for_every_flip_and_rotation(self):
         """warp(T(prev), T(flow)) must equal T(warp(prev, flow)) - any wrong vector sign shows up immediately."""
@@ -383,6 +391,7 @@ class TestLosses(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
+@unittest.skipUnless(HAVE_DATASET, NEED_DATASET)
 class TestEndToEnd(unittest.TestCase):
     def _batch(self, size=128):
         torch.manual_seed(0)

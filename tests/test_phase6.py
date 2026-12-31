@@ -4,20 +4,23 @@
 Usage (from the project root):  RT\\Scripts\\python.exe tests\\test_phase6.py
 Classes and what they need:
     TestInputValidation, TestSanitation, TestRunPolicies,  nothing but the repository (synthetic EXRs, a stand-in Blender script, ffmpeg stubs);
+    TestStabilityGuardUnits                                the stability guard's pure functions on the CPU, display_safe, the exporter's bytecode setting;
     TestBridgeHelpers                                      the few that run a whole stand-in bridge (a few TestInputValidation tests, all
                                                            of TestBridgeUnits) also need checkpoints/luminart_512_fp16.onnx and skip without it
-    TestDenoiseSeq, TestBridgeEndToEnd                     a CUDA GPU, checkpoints/luminart_512_fp16.onnx, dataset/val/seq_0019
+    TestDenoiseSeq, TestStabilityGuard, TestBridgeEndToEnd a CUDA GPU, checkpoints/luminart_512_fp16.onnx, dataset/val/seq_0019
     TestBlenderIntegration                                 ... and Blender (LUMINART_BLENDER, PATH or C:\\Program Files\\Blender Foundation);
                                                            skipped, with the reason, when any of it is missing
 The Blender tests build brand-new scenes in a temporary folder (tests/make_unseen_scene.py), never touch dataset/ (they only read it) and
 check that the .blend is byte-identical after every run. On a clone without checkpoints/ and dataset/ nothing here fails: what cannot run is skipped.
 """
 import _thread
+import ast
 import contextlib
 import glob
 import hashlib
 import io
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -153,6 +156,27 @@ def real_frames(indices):
         frames.append(dict(noisy=src["noisy"].copy(), albedo=src["albedo"].copy(), normal=src["normal"].copy(), depth=src["depth"][..., 0].copy(),
                            vector=src["vector"].copy()))
     return frames, [rotations[t % 8] for t in indices]
+
+
+def static_frame(kind, level, index, p=0.3, size=512):
+    """A synthetic frame of a locked-off camera: a flat grey wall facing the camera (albedo 0.8, depth 5, zero motion, exponential 1-SPP noise of mean
+    0.8, fresh noise per frame index) with a 64 x 64 patch at rows / columns 192 .. 255. kind 'emitter': an emissive square of radiance `level`
+    (albedo 0, noise-free); kind 'glint': a chrome-like patch (albedo 0.9) whose pixels are hit with probability p and then read `level`."""
+    g = torch.Generator().manual_seed(1000 + index)
+    albedo = torch.full((3, size, size), 0.8)
+    noisy = 0.8 * -torch.log(torch.rand(3, size, size, generator=g).clamp_min(1e-6))
+    patch = (slice(192, 256), slice(192, 256))
+    if kind == "emitter":
+        albedo[:, patch[0], patch[1]] = 0.0
+        noisy[:, patch[0], patch[1]] = level
+    else:
+        albedo[:, patch[0], patch[1]] = 0.9
+        hit = (torch.rand(1, 64, 64, generator=g) < p).float()
+        noisy[:, patch[0], patch[1]] = hit * level + (1 - hit) * 1e-3
+    normal = torch.zeros(3, size, size)
+    normal[2] = 1.0
+    return D.Frame(noisy=noisy, albedo=albedo, normal=normal, depth=torch.full((1, size, size), 5.0 / 30.0), flow=torch.zeros(2, size, size),
+                   index=index, seq=f"static-{kind}-{level:g}")
 
 
 def display_u8(linear_hwc, exposure):
@@ -477,6 +501,77 @@ class TestSanitation(unittest.TestCase):
         for name in ("noisy", "albedo", "normal", "depth"):
             self.assertTrue(torch.equal(getattr(out, name), getattr(f, name)), name)
         self.assertEqual(float(f.flow[0, 0, 0]), 2.5, "the caller's frame must not be modified")
+
+
+# --------------------------------------------------------------------------- #
+# the stability guard's pure functions (v3.0.1), display_safe and the exporter's bytecode setting (no GPU, no checkpoints)
+# --------------------------------------------------------------------------- #
+class TestStabilityGuardUnits(unittest.TestCase):
+    def test_the_ceiling_is_the_per_channel_window_maximum_and_never_below_the_floor(self):
+        den = torch.full((1, 3, 24, 24), 1.001)
+        noisy_log = torch.zeros(1, 3, 24, 24)                                    # an all-dark frame ...
+        floor_log = math.log1p(D.CEILING_FLOOR / 1.001)
+        dark = D.stability_ceiling(noisy_log, den)
+        self.assertEqual(tuple(dark.shape), (1, 3, 24, 24))
+        torch.testing.assert_close(dark, torch.full_like(dark, floor_log))      # ... has the floor everywhere: nothing at or below 100 radiance is ever touched
+        noisy_log[0, 0, 12, 12] = math.log1p(500.0)                              # one bright red sample (irradiance 500, above the floor)
+        c = D.stability_ceiling(noisy_log, den)
+        for y, x in ((12, 12), (8, 8), (16, 16), (8, 16)):                       # inside its 9 x 9 window: that sample's own log value
+            self.assertAlmostEqual(float(c[0, 0, y, x]), math.log1p(500.0), places=5, msg=(y, x))
+        for y, x in ((7, 12), (12, 17), (3, 3), (20, 20)):                       # outside it, or in another channel: the floor
+            self.assertAlmostEqual(float(c[0, 0, y, x]), floor_log, places=5, msg=(y, x))
+        self.assertAlmostEqual(float(c[0, 1, 12, 12]), floor_log, places=5)
+        self.assertAlmostEqual(float(c[0, 2, 12, 12]), floor_log, places=5)
+        noisy_log[0, 0, 12, 12] = math.log1p(50.0)                               # a sample BELOW the floor does not lower the ceiling under it
+        self.assertAlmostEqual(float(D.stability_ceiling(noisy_log, den)[0, 0, 12, 12]), floor_log, places=5)
+        dark_albedo = torch.full((1, 3, 24, 24), 0.05 + 1e-3)                    # the floor is in RADIANCE: a dark surface has a higher log-irradiance floor
+        self.assertAlmostEqual(float(D.stability_ceiling(torch.zeros(1, 3, 24, 24), dark_albedo)[0, 0, 0, 0]), math.log1p(D.CEILING_FLOOR / 0.051), places=4)
+        emitter = torch.zeros(1, 3, 24, 24)                                      # a noise-free emitter of radiance 1e5: its ceiling is its own value, whatever the level
+        emitter[:, :, 4:20, 4:20] = math.log1p(1e5 / 1.001)
+        e = D.stability_ceiling(emitter, den)
+        self.assertAlmostEqual(float(e[0, 1, 12, 12]), math.log1p(1e5 / 1.001), places=4)
+        self.assertTrue(bool(torch.isfinite(e).all()))
+
+    def test_non_finite_values_are_replaced_by_the_noisy_value_and_never_by_a_placeholder(self):
+        out = torch.zeros(1, 3, 6, 6)
+        out[0, 0, 0, 0], out[0, 1, 1, 1], out[0, 2, 2, 2], out[0, 0, 3, 3] = float("nan"), float("inf"), -float("inf"), 5.0
+        noisy_log = torch.full((1, 3, 6, 6), 2.0)
+        noisy_log[0, 0, 0, 0] = float("nan")                                     # the input is bad there as well: the fallback is then 0, still finite
+        ceiling = torch.full((1, 3, 6, 6), 1.5)
+        fixed, pixels, values = D.repair_output(out, noisy_log, ceiling)
+        self.assertEqual((pixels, values), (3, 3))
+        self.assertTrue(bool(torch.isfinite(fixed).all()))
+        self.assertEqual(float(fixed[0, 0, 0, 0]), 0.0)                          # NaN output, NaN input: 0.0
+        self.assertEqual(float(fixed[0, 1, 1, 1]), 1.5)                          # +Inf output: the noisy value 2.0 clamped to the ceiling
+        self.assertEqual(float(fixed[0, 2, 2, 2]), 1.5)                          # -Inf output likewise
+        self.assertEqual(float(fixed[0, 0, 3, 3]), 5.0)                          # a finite value is not touched here (the ceiling does that)
+        self.assertLess(float(fixed.max()), 1e29)
+        free, pixels, _ = D.repair_output(out, noisy_log)                        # no ceiling (spatial-only): the noisy value itself
+        self.assertEqual((pixels, float(free[0, 1, 1, 1]), float(free[0, 2, 2, 2])), (3, 2.0, 2.0))
+        huge = torch.full((1, 3, 2, 2), float("inf"))
+        self.assertLessEqual(float(D.repair_output(huge, torch.full((1, 3, 2, 2), float("inf")))[0].max()), D.NO_CEILING)   # even an infinite input stays finite
+
+    def test_display_safe_limits_what_the_metrics_see_and_says_when_it_did(self):
+        ok = torch.rand(3, 8, 8) * 100
+        shown, extreme = S.display_safe(ok)
+        self.assertTrue(torch.equal(shown, ok) and not extreme)
+        bad = ok.clone()
+        bad[0, 0, 0], bad[1, 1, 1], bad[2, 2, 2], bad[0, 3, 3] = float("nan"), float("inf"), 3e38, -4.0
+        shown, extreme = S.display_safe(bad)
+        self.assertTrue(extreme)
+        self.assertTrue(bool(torch.isfinite(shown).all()))
+        self.assertEqual((float(shown[0, 0, 0]), float(shown[1, 1, 1]), float(shown[2, 2, 2]), float(shown[0, 3, 3])), (0.0, S.DISPLAY_RADIANCE_MAX, S.DISPLAY_RADIANCE_MAX, 0.0))
+        import train as T                                                        # the premise: the display transform itself turns such a value into NaN
+        self.assertTrue(bool(torch.isnan(T.display(torch.full((1, 3, 2, 2), 3e38), torch.ones(1, 1, 1, 1))).any()))
+        self.assertTrue(bool(torch.isfinite(T.display(shown[None], torch.ones(1, 1, 1, 1))).all()))
+
+    def test_the_exporter_stops_blenders_python_from_writing_bytecode_before_it_imports_the_repos_helpers(self):
+        """Blender 5.x's embedded Python ignores PYTHONDONTWRITEBYTECODE (which the bridge sets), so the exporter has to say it itself, before data_gen is imported."""
+        tree = ast.parse((ROOT / "scripts" / "blender_export_passes.py").read_text(encoding="utf-8"))
+        flag = [n.lineno for n in tree.body if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "sys.dont_write_bytecode" and ast.unparse(n.value) == "True"]
+        helpers = [n.lineno for n in tree.body if isinstance(n, ast.Import) and any(a.name in ("generate_scenes", "render_sequence") for a in n.names)]
+        self.assertEqual(len(flag), 1, "sys.dont_write_bytecode = True must be set once at the top level of scripts/blender_export_passes.py")
+        self.assertTrue(helpers and flag[0] < min(helpers), (flag, helpers))
 
 
 # --------------------------------------------------------------------------- #
@@ -863,6 +958,8 @@ class TestDenoiseSeq(unittest.TestCase):
         self.assertEqual(rep2["exposure"]["value"], 2.0)
 
     def test_a_non_finite_network_output_is_replaced_and_drops_the_history(self):
+        """The last line of defence in this tool: a result that reaches it non-finite anyway (the engine's own guard is bypassed here by editing the
+        result after the fact) is still never written, never replaced by a placeholder, and drops the history."""
         seq = copy_real(self.tmp / "in", range(4))
         real_denoise = self.engine.denoise
 
@@ -877,11 +974,94 @@ class TestDenoiseSeq(unittest.TestCase):
             rep = self.run_seq(seq, self.tmp / "out")
         self.assertGreater(rep["nan_inf"]["network_output_values_replaced"], 300)
         self.assertEqual(rep["nan_inf"]["nonfinite_values_in_written_exr"], 0)
-        self.assertIn({"frame": 1, "reason": "non-finite network output"}, rep["history_resets"])
+        self.assertIn({"frame": 1, "reason": "nonfinite_reset", "after_this_frame": True}, rep["history_resets"])
         self.assertEqual(rep["frames_using_history"], [1, 3])                    # frame 1 had history; frame 2 restarts (it was dropped); frame 3 uses frame 2
         for i in range(4):
-            self.assertTrue(bool(np.isfinite(read_exr(self.tmp / "out" / f"denoised_{i:04d}.exr")).all()), i)
+            arr = read_exr(self.tmp / "out" / f"denoised_{i:04d}.exr")
+            self.assertTrue(bool(np.isfinite(arr).all()) and float(arr.max()) < 1e29, i)   # finite, and never the old 1e30 placeholder
         self.assertTrue(any("non-finite output" in n for n in rep["notes"]))
+        self.assertEqual(rep["status"], "warning")
+
+    def test_a_non_finite_network_output_is_counted_warned_and_never_written(self):
+        """The same, from the real engine: the ORT output buffer is poisoned after the real run of the second frame, so it is the engine's guard that acts."""
+        seq = copy_real(self.tmp / "in", range(4), labels=range(1, 5))
+        real, calls = self.engine._run, {"n": 0}
+
+        def run():
+            real()
+            if calls["n"] == 1:
+                self.engine._y[0, :, 10:20, 10:20] = float("nan")
+                self.engine._y[0, 1, 30, 30] = float("inf")
+            calls["n"] += 1
+        messages = []
+        with mock.patch.object(self.engine, "_run", run):
+            rep = S.run(args_for(seq, self.tmp / "out"), engine=self.engine, log=messages.append)
+        st = rep["stability"]
+        self.assertEqual(rep["status"], "warning")
+        self.assertEqual((st["nonfinite_network_replaced"], rep["nan_inf"]["network_output_values_replaced"]), (101, 301))   # 100 pixels x 3 channels + 1 value
+        self.assertEqual(st["history_resets"], {"cut": 0, "camera_change": 0, "gap": 0, "nonfinite_reset": 1, "runaway_reset": 0})
+        self.assertIn({"frame": 2, "reason": "nonfinite_reset", "after_this_frame": True}, rep["history_resets"])
+        self.assertEqual(rep["frames_using_history"], [2, 4])                    # frame 2 had history; frame 3 restarts (it was dropped); frame 4 uses frame 3
+        self.assertEqual((st["nonfinite_written_exr"], rep["nan_inf"]["nonfinite_values_in_written_exr"]), (0, 0))
+        for n in range(1, 5):
+            arr = read_exr(self.tmp / "out" / f"denoised_{n:04d}.exr")
+            self.assertTrue(bool(np.isfinite(arr).all()) and float(arr.max()) < 1e29, n)   # finite, and never the old 1e30 placeholder
+        self.assertLess(st["max_written_radiance"], 1e29)
+        self.assertTrue(any("non-finite" in w for w in rep["warnings"]), rep["warnings"])
+        self.assertTrue(any(m.startswith("WARNING:") and "non-finite" in m for m in messages), messages)
+        self.assertTrue(any(m.startswith("done:") and "status: warning" in m for m in messages), messages)
+        self.assertTrue(any("history reset after frame 2: nonfinite_reset" in m for m in messages), messages)
+
+    def test_report_json_counts_what_the_guard_saw_and_a_healthy_run_is_status_ok(self):
+        seq = copy_real(self.tmp / "in", range(12), labels=range(1, 13))
+        rep = self.run_seq(seq, self.tmp / "out", "--cut-frames", "7")
+        st = rep["stability"]
+        self.assertEqual((rep["status"], rep["warnings"]), ("ok", []))
+        self.assertEqual((st["nonfinite_input_replaced"], st["nonfinite_network_replaced"], st["runaway_clamped_pixels"], st["runaway_frames"], st["nonfinite_written_exr"]),
+                         (0, 0, 0, [], 0))
+        self.assertEqual(st["history_resets"], {"cut": 1, "camera_change": 0, "gap": 0, "nonfinite_reset": 0, "runaway_reset": 0})
+        self.assertEqual(rep["history_resets"], [{"frame": 7, "reason": "cut"}])
+        guard = st["guard"]
+        self.assertEqual((guard["enabled"], guard["ceiling_window_px"], guard["ceiling_floor_radiance"], guard["runaway_ratio"]),
+                         (True, D.CEILING_WINDOW, D.CEILING_FLOOR, D.RUNAWAY_RATIO))
+        written = max(float(read_exr(self.tmp / "out" / f"denoised_{n:04d}.exr").max()) for n in range(1, 13))
+        self.assertEqual(st["max_written_radiance"], written)
+        self.assertEqual(st["min_raw_radiance"], rep["linear_output"]["raw_min_radiance"])
+        self.assertTrue(0 <= st["ceiling_limited_frames"] <= 12 and st["ceiling_limited_pixels"] >= st["ceiling_limited_frames"])
+        self.assertEqual(rep["nan_inf"]["nonfinite_values_in_written_exr"], 0)    # the legacy keys stay
+        off = D.DenoiserEngine(stability_guard=False)                             # an engine without the guard is reported, never silently accepted
+        try:
+            rep_off = S.run(args_for(copy_real(self.tmp / "in2", range(2)), self.tmp / "out2"), engine=off, log=quiet)
+        finally:
+            del off
+        self.assertEqual(rep_off["status"], "warning")
+        self.assertFalse(rep_off["stability"]["guard"]["enabled"])
+        self.assertTrue(any("stability guard is switched off" in w for w in rep_off["warnings"]), rep_off["warnings"])
+
+    def test_one_extreme_frame_cannot_turn_the_metrics_into_nan_and_is_flagged(self):
+        """v3.0.0 wrote 1e30 for +Inf; displayed, that overflows float32 inside the ACES polynomial, and one such pixel made the whole-run PSNR 'nan dB'."""
+        seq = copy_real(self.tmp / "in", range(3), refs=True)
+        real_denoise = self.engine.denoise
+
+        def wild(frame):
+            res = real_denoise(frame)
+            if frame.index == 1:
+                res.linear[:, 40:44, 40:44] = 1e30
+                res.linear[:, 50, 50] = 3e38
+            return res
+        messages = []
+        with mock.patch.object(self.engine, "denoise", wild):
+            rep = S.run(args_for(seq, self.tmp / "out"), engine=self.engine, log=messages.append)
+        m = rep["metrics"]
+        self.assertTrue(all(math.isfinite(v) for v in (m["denoised"]["psnr"], m["denoised"]["ssim"], m["noisy"]["psnr"], m["noisy"]["ssim"])), m)
+        self.assertTrue(all(math.isfinite(r["denoised"]["psnr"]) and math.isfinite(r["denoised"]["ssim"]) for r in m["per_frame"]), m["per_frame"])
+        self.assertEqual([r["frame"] for r in m["per_frame"] if r.get("extreme_values")], [1])      # the bad frame is named, not hidden
+        self.assertEqual(rep["status"], "warning")
+        self.assertTrue(any("frame(s) [1]" in w and "limited for the metrics" in w for w in rep["warnings"]), rep["warnings"])
+        self.assertTrue(any(x.startswith("metrics vs") and "FLAGGED frame(s) [1]" in x for x in messages), messages)
+        self.assertGreater(m["denoised"]["psnr"], m["noisy"]["psnr"] + 5.0)
+        shown = load_png(self.tmp / "out" / "denoised_0001.png")
+        self.assertEqual(int(shown[40:44, 40:44].min()), 255, "an extreme pixel shows as white, not as the black a NaN becomes")
 
     def test_references_that_do_not_belong_to_their_frame_are_not_scored(self):
         seq = copy_real(self.tmp / "in", range(2), refs=True)
@@ -1064,6 +1244,157 @@ class TestDenoiseSeq(unittest.TestCase):
         self.assertTrue(any("ffmpeg failed" in n and "compare.gif written instead" in n for n in rep["notes"]), rep["notes"])
         self.assertEqual(sorted(p.name for p in out.glob("compare*") if not p.name.startswith("compare_0")), ["compare.gif"])
         self.assertTrue((out / "compare_0099.png").is_file())
+
+
+# --------------------------------------------------------------------------- #
+# the stability guard in the real engine (v3.0.1)
+# --------------------------------------------------------------------------- #
+@unittest.skipUnless(HAVE_GPU, NEED_GPU)
+class TestStabilityGuard(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.engine = D.DenoiserEngine()
+        cls.engine.vram.attempts = 1
+        cls.seq = D.Sequence(SEQ19, with_ref=False).load_all()
+
+    @classmethod
+    def tearDownClass(cls):
+        del cls.engine
+        torch.cuda.empty_cache()
+
+    def setUp(self):
+        self.engine.stability_guard = True
+        self.engine.set_temporal(True)
+        self.engine.reset_history()
+
+    def tearDown(self):
+        self.engine.stability_guard = True
+        self.engine.set_temporal(True)
+        self.engine.reset_history()
+
+    def run_static(self, kind, level, frames, guard=True, p=0.3, keep=()):
+        """The engine on `frames` consecutive static frames -> (the largest linear value of every frame, {index: linear on the CPU for the indexes in keep},
+        the GuardStats of every frame)."""
+        self.engine.stability_guard = guard
+        self.engine.reset_history()
+        peaks, kept, stats = [], {}, []
+        for k in range(frames):
+            res = self.engine.denoise(static_frame(kind, level, k, p))
+            peaks.append(float(torch.nan_to_num(res.linear, nan=0.0, posinf=3e38).max()))
+            stats.append(res.guard)
+            if k in keep:
+                kept[k] = res.linear.cpu()
+        return peaks, kept, stats
+
+    def poisoned(self, at, poison):
+        """mock.patch for engine._run: after the real ORT run number `at` (counted from here) `poison(y)` edits the engine's fp16 output buffer in place."""
+        real, calls = self.engine._run, {"n": 0}
+
+        def run():
+            real()
+            if calls["n"] == at:
+                poison(self.engine._y)
+            calls["n"] += 1
+        return mock.patch.object(self.engine, "_run", run)
+
+    def test_a_static_hdr_glint_stays_bounded_for_240_frames_without_any_runaway_or_placeholder(self):
+        level = 2700.0                                                           # the chrome highlight of the unseen 240-frame test shot
+        peaks, kept, stats = self.run_static("glint", level, 240, keep=(239,))
+        self.assertTrue(all(math.isfinite(x) for x in peaks))
+        self.assertLess(max(peaks[1:]), 1e4, "no runaway")                       # (frame 0 has no history: it is the spatial network's own output, untouched)
+        self.assertLessEqual(max(peaks[1:]), level * 1.01, "nothing is brighter than the brightest sample around it")
+        self.assertLess(float(kept[239].max()), 1e29, "never a 1e30 placeholder")
+        self.assertEqual((sum(g.nonfinite_pixels for g in stats), [g.history_dropped for g in stats if g.history_dropped]), (0, []))
+        self.assertGreater(sum(g.limited_pixels for g in stats), 0, "the guard must really have limited something on this shot")
+        self.assertLess(max(g.runaway_pixels for g in stats), D.RUNAWAY_FRAME_FRACTION * 512 * 512, "pixels at the patch's edge may run away; the frame as a whole does not")
+        region = float(kept[239][:, 192:256, 192:256].mean())
+        self.assertTrue(0.3 * 810 < region < 3.0 * 810, region)                  # the patch's true mean is 0.3 * 2700 = 810: bounded, not exact
+        peaks_off, _, _ = self.run_static("glint", level, 40, guard=False)
+        self.assertGreater(max(peaks_off), 1e4, "the premise: the unguarded v3.0.0 loop runs away on this very shot within a few frames")
+
+    def test_a_noise_free_emitter_keeps_its_radiance_whatever_it_is(self):
+        for level in (100.0, 1000.0, 1e5):
+            with self.subTest(level=level):
+                peaks, kept, _ = self.run_static("emitter", level, 100, keep=(99,))
+                inner = float(kept[99][:, 200:248, 200:248].mean())              # well inside the 64 x 64 square
+                self.assertTrue(0.9 * level < inner < 1.05 * level, inner)
+                self.assertLessEqual(max(peaks[1:]), 1.05 * level)
+        peaks_off, _, _ = self.run_static("emitter", 1000.0, 30, guard=False)
+        self.assertGreater(max(peaks_off), 1e5, "the premise: the unguarded loop runs away at the emitter's edge (100 x its radiance) within 30 frames")
+
+    def test_a_frame_without_history_is_untouched_and_one_with_history_changes_only_what_it_reports_as_limited(self):
+        limited = []
+        for t in range(self.seq.n - 1):                                          # frame t on its own (no history), then frame t + 1 on top of it
+            first, second = {}, {}
+            for guard in (False, True):
+                self.engine.stability_guard = guard
+                self.engine.reset_history()
+                r0 = self.engine.denoise(self.seq.frame(t))
+                first[guard] = (r0.linear.clone(), r0.guard)
+                r1 = self.engine.denoise(self.seq.frame(t + 1))
+                second[guard] = (r1.linear.clone(), r1.guard)
+            self.assertTrue(torch.equal(first[False][0], first[True][0]), f"frame {t} has no history: bit-identical to v3.0.0")
+            self.assertEqual((first[True][1].limited_pixels, first[True][1].runaway_pixels), (0, 0))
+            plain, guarded, g = second[False][0], second[True][0], second[True][1]
+            self.assertEqual(int((plain != guarded).any(0).sum()), g.limited_pixels, t)       # where the guard acts is where it says
+            self.assertEqual((g.nonfinite_pixels, g.runaway_pixels, g.history_dropped), (0, 0, None))
+            limited.append(g.limited_pixels)
+        self.assertGreater(sum(limited), 0, "premise: some frame of seq_0019 has pixels above their ceiling")
+        self.assertLess(max(limited), 1000, "a handful of highlight pixels, not the image")
+
+    def test_a_non_finite_network_output_is_replaced_by_the_noisy_value_and_drops_the_history(self):
+        def poison(y):
+            y[0, :, 10:20, 10:20] = float("nan")
+            y[0, 1, 30, 30] = float("inf")
+            y[0, 2, 40, 40] = -float("inf")
+        frames = [self.seq.frame(t) for t in range(5)]
+        with self.poisoned(1, poison):
+            results = [self.engine.denoise(f) for f in frames]
+        bad = results[1]
+        self.assertEqual((bad.guard.nonfinite_pixels, bad.guard.nonfinite_values, bad.guard.history_dropped), (102, 302, "nonfinite_reset"))
+        for r in results:
+            self.assertTrue(bool(torch.isfinite(r.linear).all()) and bool(torch.isfinite(r.log).all()), r.frame_index)
+            self.assertLess(float(r.linear.max()), 1e29, "no 1e30 placeholder")
+        f = frames[1].to(self.engine.device, inputs_only=True)                   # the fallback is the frame's own noisy value, held to the ceiling
+        noisy_log, flag = D.log_demod(f.noisy[None], f.albedo[None], self.engine.eps)
+        den = torch.where(flag > 0.5, 1.0, f.albedo[None]) + self.engine.eps
+        want = torch.minimum(noisy_log, D.stability_ceiling(noisy_log, den))[0]
+        for y, x in ((10, 10), (15, 12), (19, 19)):
+            torch.testing.assert_close(bad.log[:, y, x], want[:, y, x], atol=1e-6, rtol=0)
+        torch.testing.assert_close(bad.log[1, 30, 30], want[1, 30, 30], atol=1e-6, rtol=0)
+        torch.testing.assert_close(bad.log[2, 40, 40], want[2, 40, 40], atol=1e-6, rtol=0)
+        self.assertEqual((results[2].history_used, results[2].history_reset), (False, "nonfinite_reset"))   # the next frame starts over ...
+        self.assertEqual((results[3].history_used, results[3].history_reset), (True, None))                  # ... and the one after it uses that
+        self.assertEqual([r.guard.nonfinite_pixels for r in results], [0, 102, 0, 0, 0])
+
+    def test_the_spatial_only_mode_has_no_ceiling_but_still_never_outputs_a_non_finite_value(self):
+        frame = self.seq.frame(2)
+        self.engine.set_temporal(False)
+        self.engine.stability_guard = False
+        plain = self.engine.denoise(frame).linear.clone()
+        self.engine.stability_guard = True
+        guarded = self.engine.denoise(frame)
+        self.assertTrue(torch.equal(plain, guarded.linear), "no recurrence, no ceiling: bit-identical to v3.0.0")
+        self.assertEqual((guarded.guard.limited_pixels, guarded.guard.nonfinite_pixels), (0, 0))
+        with self.poisoned(0, lambda y: y.__setitem__((0, slice(None), slice(5, 9), slice(5, 9)), float("inf"))):
+            bad = self.engine.denoise(frame)
+        self.assertEqual(bad.guard.nonfinite_pixels, 16)
+        self.assertTrue(bool(torch.isfinite(bad.linear).all()) and float(bad.linear.max()) < 1e29)
+        self.assertEqual(self.engine.denoise(frame).history_reset, "spatial-only")
+
+    def test_a_frame_whose_output_runs_away_over_a_region_drops_the_history(self):
+        def poison(y):
+            y[0, :, 100:228, 100:228] += 8.0                                     # 128 x 128 = 16384 pixels (6 % of the frame), e^8 x above what the input supports
+        frames = [self.seq.frame(t) for t in range(4)]
+        with self.poisoned(1, poison):
+            results = [self.engine.denoise(f) for f in frames]
+        bad = results[1].guard
+        self.assertGreater(bad.runaway_pixels, 0.05 * 512 * 512)
+        self.assertEqual(bad.history_dropped, "runaway_reset")
+        self.assertEqual((results[2].history_used, results[2].history_reset), (False, "runaway_reset"))
+        self.assertEqual((results[3].history_used, results[3].history_reset), (True, None))
+        self.assertLess(float(results[1].linear[:, 100:228, 100:228].max()), 1e4, "limited to its ceiling regardless")
+        self.assertEqual(sum(r.guard.history_dropped is not None for r in results), 1, "only the poisoned frame drops the history")
 
 
 # --------------------------------------------------------------------------- #
@@ -1609,7 +1940,7 @@ class TestBlenderIntegration(unittest.TestCase):
         """Scene 1019 (val seq_0019) rebuilt by the generator, saved as a .blend and exported by the BRIDGE: every G-buffer of all 8 frames is
         bit-identical to the stored dataset, and so is camera_world_to_view (the same view_rotation function)."""
         blend = self.tmp / "val1019.blend"
-        code = ("import sys; sys.path.insert(0, r'%s'); import bpy, generate_scenes as g; g.build_scene(1019, 8, 512); "
+        code = ("import sys; sys.dont_write_bytecode = True; sys.path.insert(0, r'%s'); import bpy, generate_scenes as g; g.build_scene(1019, 8, 512); "   # (Blender's Python would drop a .pyc into data_gen/)
                 "bpy.ops.wm.save_as_mainfile(filepath=r'%s')" % (ROOT / "data_gen", blend))
         done = subprocess.run([BLENDER, "--background", "--factory-startup", "--python-exit-code", "1", "--python-expr", code], capture_output=True, text=True, timeout=300)
         self.assertEqual(done.returncode, 0, done.stdout[-1500:] + done.stderr[-1500:])
@@ -1807,6 +2138,20 @@ class TestBlenderIntegration(unittest.TestCase):
                     self.assertIn(needle, warnings[0])
                 self.assertIn("nothing is changed", warnings[0])
                 self.assertEqual(meta["working_space"], "Linear Rec.709")
+
+    def test_a_real_export_leaves_no_bytecode_in_the_repositorys_data_gen(self):
+        """Blender's embedded Python ignores PYTHONDONTWRITEBYTECODE: unless the exporter says sys.dont_write_bytecode itself, every export drops
+        cpython-3xx .pyc files of data_gen/generate_scenes and render_sequence next to the helpers. The export runs from a copy of scripts/ and data_gen/
+        without any __pycache__: a valid .pyc already in the real repository would be read, not rewritten, and would hide a regression."""
+        copy = self.tmp / "bytecode_repo"
+        for sub in ("scripts", "data_gen"):
+            shutil.copytree(ROOT / sub, copy / sub, ignore=shutil.ignore_patterns("__pycache__"))
+        done = subprocess.run([BLENDER, "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(copy / "scripts" / "blender_export_passes.py"),
+                               "--", "--blend", str(self.scene("main")), "--out", str(self.tmp / "bytecode"), "--width", "512", "--height", "512", "--frames", "1:1"],
+                              capture_output=True, text=True, timeout=600, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+        self.assertEqual(done.returncode, 0, done.stdout[-1500:] + done.stderr[-1500:])
+        self.assertTrue((self.tmp / "bytecode" / "frame_0000_seedA.exr").is_file(), "the export ran from the copy and produced its frame")
+        self.assertEqual(sorted(p.relative_to(copy).as_posix() for p in copy.rglob("*.pyc")), [], "the export must not write any .pyc next to data_gen's helpers")
 
 
 def load_exr_channels_names(path):

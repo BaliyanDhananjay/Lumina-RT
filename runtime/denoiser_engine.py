@@ -10,7 +10,24 @@ Per frame, everything outside the ONNX graph runs on PyTorch CUDA tensors; the g
   3. pack                features = [noisy_log 3 | history 3 | mask 1 | normal 3 | depth 1 | albedo 3]  fp16 [1, 14, H, W]
   4. ONNX Runtime        run_with_iobinding on CUDAExecutionProvider, fp16 [1, 14, H, W] -> fp16 [1, 3, H, W];
                          torch.cuda.synchronize() before AND after, so PyTorch's stream and ORT's stream never race
-  5. remodulation        linear radiance = expm1(out) * (A_safe + eps)                                             dataset.remodulate
+  5. stability guard     (v3.0.1) the output is made finite and limited to a ceiling, see "Stability guard" below
+  6. remodulation        linear radiance = expm1(out) * (A_safe + eps)                                             dataset.remodulate
+
+Stability guard (v3.0.1). The network feeds its own output back as the next frame's history. That loop has a gain of about 1 and the network adds
+a small POSITIVE correction at bright pixels every frame, so a bright, persistent feature grows without bound. Measured on v3.0.0: on a moving-camera
+shot an HDR highlight (radiance ~250 .. 2,500) reached 1e4 after ~155 frames and overflowed float32 at frame 219; with a locked-off camera (zero motion,
+so nothing blurs the history) a noise-free emitter of radiance 100 diverged within ~30 frames and a plain grey wall within ~300. Every frame's network
+output now goes through two limits before it is remodulated, written or stored as the next history:
+  * a CEILING (frames that use the history): a pixel's output may not exceed the brightest sample of THIS frame's own 1-SPP input, in demodulated
+    irradiance and per channel, within the CEILING_WINDOW x CEILING_WINDOW window around it, unless it is at or below CEILING_FLOOR in radiance (the level
+    the loss clamps its targets at, i.e. what the network was trained to output): such pixels are never touched. A denoised value cannot be brighter than the samples
+    it is made from, so a noise-free emitter keeps its radiance whatever it is, and a bright feature can no longer grow;
+  * non-finite values (NaN / +-Inf) are replaced by the frame's own noisy value (finite, and not above the ceiling), and the history is dropped after
+    that frame ("nonfinite_reset"). A placeholder such as 1e30 is never substituted.
+Result.guard says what was done (GuardStats). A frame with more than RUNAWAY_FRAME_FRACTION of its pixels more than RUNAWAY_RATIO x above their ceiling
+drops the history too ("runaway_reset"). A frame without history (the first of a shot, the one after a reset, every frame of the spatial-only mode)
+has no recurrence behind it: it only gets the non-finite replacement and is bit-identical to v3.0.0, so "a frame without history equals the spatial-only
+result" still holds. DenoiserEngine(stability_guard=False) is the unguarded v3.0.0 engine, for measurements and for the tests that must show the loop diverging.
 
 Input conventions (identical to training, see dataset.py): noisy / ref = linear radiance, albedo = DiffCol + GlossCol, normal = unit
 view-space normal in the image frame (+X right, +Y down, +Z towards the camera; world normals rotated with meta.json's
@@ -30,6 +47,7 @@ Usage (project root):
 """
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -40,6 +58,7 @@ from pathlib import Path
 
 import numpy as np
 import torch  # MUST come before onnxruntime: on Windows ORT then binds to torch's CUDA 12 / cuDNN 9 DLLs
+import torch.nn.functional as F
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -52,8 +71,15 @@ DEFAULT_ONNX = ROOT / "checkpoints" / "luminart_512_fp16.onnx"
 IN_NAME, OUT_NAME = "features", "denoised_log"
 TORCH_DT = {"tensor(float16)": torch.float16, "tensor(float)": torch.float32}
 NP_DT = {"tensor(float16)": np.float16, "tensor(float)": np.float32}
-STAGES = ("upload", "demod", "warp_mask", "pack", "denoise", "remod")
+STAGES = ("upload", "demod", "warp_mask", "pack", "denoise", "guard", "remod")
 INPUT_FIELDS = ("noisy", "albedo", "normal", "depth", "flow")  # what the denoiser reads; ref / noisy_b are for evaluation only
+
+# Stability guard (see the module docstring); the values were measured on the 20 validation scenes, a 240-frame unseen shot and synthetic static scenes
+CEILING_WINDOW = 9             # the ceiling is the maximum of the frame's own demodulated irradiance over a 9 x 9 pixel window (per channel) ...
+CEILING_FLOOR = 100.0          # ... but never below this radiance: configs/default.yaml's loss target clamp, the level the network was trained to output
+RUNAWAY_RATIO = 16.0           # an output more than this many times above its ceiling is a runaway (the 20 validation scenes never come close: at most 8x)
+RUNAWAY_FRAME_FRACTION = 0.05  # a frame with more than this fraction of its pixels in runaway drops the recurrent history (runaway pixels are limited either way)
+NO_CEILING = 88.0              # log-irradiance used where a ceiling or a fallback is not finite: 88.7 is where expm1 overflows float32
 
 
 # --------------------------------------------------------------------------- #
@@ -226,18 +252,78 @@ class VramMonitor:
 
 
 # --------------------------------------------------------------------------- #
+# stability guard
+# --------------------------------------------------------------------------- #
+class GuardStats:
+    """What the stability guard did to one frame's output. The pixel counts of the ceiling are computed when they are first read (a few small
+    kernels that the viewer, which never reads them, does not pay for); everything else is known when the frame is done."""
+
+    def __init__(self, nonfinite_pixels=0, nonfinite_values=0, history_dropped=None, excess=None):
+        self.nonfinite_pixels = nonfinite_pixels    # pixels whose network output held a NaN / Inf: replaced by the frame's own (clamped) noisy value
+        self.nonfinite_values = nonfinite_values    # ... and the number of such values (3 per pixel at most)
+        self.history_dropped = history_dropped      # "nonfinite_reset" | "runaway_reset": why the recurrent history was dropped AFTER this frame
+        self._excess, self._limited, self._runaway = excess, None, None   # excess = network output - ceiling [1, 3, H, W] (None: no ceiling)
+
+    @property
+    def limited_pixels(self):
+        """Pixels whose output was above the ceiling and was limited to it (0 on a frame without history: it has no ceiling)."""
+        if self._limited is None:
+            self._limited = 0 if self._excess is None else int((self._excess > 0).any(1).sum())
+        return self._limited
+
+    @property
+    def runaway_pixels(self):
+        """... of which this many were more than RUNAWAY_RATIO x above it (in 1 + irradiance, i.e. more than log(RUNAWAY_RATIO) above it in the log domain)."""
+        if self._runaway is None:
+            self._runaway = 0 if self._excess is None else int((self._excess > math.log(RUNAWAY_RATIO)).any(1).sum())
+        return self._runaway
+
+    def as_dict(self):
+        return {"nonfinite_pixels": self.nonfinite_pixels, "nonfinite_values": self.nonfinite_values, "limited_pixels": self.limited_pixels,
+                "runaway_pixels": self.runaway_pixels, "history_dropped": self.history_dropped}
+
+    def __repr__(self):
+        return f"GuardStats({self.as_dict()})"
+
+
+def stability_ceiling(noisy_log, den, *, window=CEILING_WINDOW, floor=CEILING_FLOOR):
+    """Per-pixel ceiling of the network's log-irradiance output, [B, 3, H, W].
+
+    noisy_log: the frame's log1p(demodulated irradiance) as the network sees it; den: A_safe + eps of the demodulation (the factor that remodulation
+    multiplies back). The ceiling is the maximum of noisy_log over a window x window box per channel (the logarithm is monotone, so this is the log of
+    the brightest sample around the pixel; two 1-D passes), and never below log1p(floor / den), i.e. never below `floor` in radiance.
+    """
+    pad = window // 2
+    peak = F.max_pool2d(F.max_pool2d(noisy_log, (1, window), 1, (0, pad)), (window, 1), 1, (pad, 0))
+    if not torch.is_tensor(floor):
+        floor = torch.tensor(floor, dtype=den.dtype, device=den.device)
+    return torch.maximum(peak, torch.log1p(torch.div(floor, den)))
+
+
+def repair_output(out, noisy_log, ceiling=None):
+    """The non-finite replacement: every value of `out` that is NaN / +-Inf becomes the frame's own noisy value (clamped to the ceiling when there is
+    one, and always finite). -> (out, bad pixels, bad values). A ceiling that is itself not finite (a corrupt input pixel) is taken as 'no ceiling'."""
+    bad = ~torch.isfinite(out)
+    fallback = torch.nan_to_num(noisy_log, nan=0.0, posinf=NO_CEILING, neginf=0.0).clamp(max=NO_CEILING)
+    if ceiling is not None:
+        fallback = torch.minimum(fallback, ceiling)
+    return torch.where(bad, fallback, out), int(bad.any(1).sum()), int(bad.sum())
+
+
+# --------------------------------------------------------------------------- #
 # engine
 # --------------------------------------------------------------------------- #
 @dataclass
 class Result:
     linear: torch.Tensor     # [3, H, W] denoised linear radiance (CUDA)
-    log: torch.Tensor        # [3, H, W] network output, log-irradiance
+    log: torch.Tensor        # [3, H, W] network output, log-irradiance (after the stability guard)
     mask: torch.Tensor       # [1, H, W] disocclusion mask that was fed in (all 0 without history)
-    timings: dict            # milliseconds: upload, demod, warp_mask, pack, denoise (ORT kernels), remod, total
+    timings: dict            # milliseconds: upload, demod, warp_mask, pack, denoise (ORT kernels), guard, remod, total
     frame_index: int
     history_used: bool
-    history_reset: str | None  # why the history was not used: "start" | "discontinuity" | "spatial-only" | None
+    history_reset: str | None  # why the history was not used: "start" | "discontinuity" | "spatial-only" | "nonfinite_reset" | "runaway_reset" | None
     inputs: Frame | None = None  # the frame's INPUT_FIELDS on the device, as the engine used them (the viewer reuses them for display)
+    guard: GuardStats | None = None  # what the stability guard did to this frame
 
 
 @dataclass
@@ -265,7 +351,9 @@ def mirror_tile(x, h, w):
 
 
 class DenoiserEngine:
-    def __init__(self, onnx_path=None, *, eps=None, nhwc=True, device="cuda", temporal=True, monitor_vram=False):
+    def __init__(self, onnx_path=None, *, eps=None, nhwc=True, device="cuda", temporal=True, monitor_vram=False, stability_guard=True):
+        """stability_guard=False restores the v3.0.0 behaviour (no ceiling, no non-finite replacement); it exists to measure what the guard does and
+        for the tests that must show the unguarded loop diverging. Never switch it off for real work."""
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA is not available to PyTorch")
         self.path = Path(onnx_path) if onnx_path else DEFAULT_ONNX
@@ -284,6 +372,8 @@ class DenoiserEngine:
         self._io.bind_input(inp.name, "cuda", 0, NP_DT[inp.type], tuple(self._x.shape), self._x.data_ptr())
         self._io.bind_output(out.name, "cuda", 0, NP_DT[out.type], tuple(self._y.shape), self._y.data_ptr())
         self.temporal, self._prev = temporal, None
+        self.stability_guard, self._dropped = bool(stability_guard), None   # _dropped: why the guard dropped the history after the last frame
+        self._floor = torch.tensor(CEILING_FLOOR, dtype=torch.float32, device=self.device)
         self.vram = VramMonitor()
         torch.cuda.synchronize()
         self._run()  # warm-up of the ORT graph: cuDNN heuristics / kernel loading happen here, not on the first real frame
@@ -323,13 +413,39 @@ class DenoiserEngine:
 
     def reset_history(self):
         """Forget the previous output: the next frame is denoised like frame 0 (history = its own noisy input, mask 0)."""
-        self._prev = None
+        self._prev, self._dropped = None, None
 
     def set_temporal(self, on):
         """Full temporal (True) or Spatial-Only (False). Changing the mode also resets the history."""
         if bool(on) != self.temporal:
             self.temporal = bool(on)
             self.reset_history()
+
+    @torch.no_grad()
+    def _limit(self, out, noisy, den, recurrent):
+        """Stage 5, the stability guard (module docstring): out [1, 3, H, W] network output (log-irradiance), noisy = this frame's log1p(irradiance),
+        den = A_safe + eps, recurrent = whether this frame used the history (only then is there a ceiling). -> (guarded output, GuardStats). The common
+        frame costs a handful of kernels and two scalar reads; the work for non-finite values and for runaway counting happens only when a frame needs it."""
+        h, w = out.shape[-2:]
+        ceiling = stability_ceiling(noisy, den, floor=self._floor) if recurrent else None
+        probe = out - ceiling if ceiling is not None else out       # finite everywhere unless the network output (or a corrupt input pixel) is not
+        lo, hi = (float(v) for v in torch.aminmax(probe))
+        bad_pixels = bad_values = 0
+        if not (math.isfinite(lo) and math.isfinite(hi)):           # rare: NaN / Inf from the network
+            if ceiling is not None:
+                ceiling = torch.nan_to_num(ceiling, nan=NO_CEILING, posinf=NO_CEILING, neginf=NO_CEILING)
+            out, bad_pixels, bad_values = repair_output(out, noisy, ceiling)
+            probe = out - ceiling if ceiling is not None else out
+            hi = float(probe.amax())
+        if ceiling is not None:
+            out = torch.minimum(out, ceiling)
+        dropped = None
+        if bad_pixels:
+            dropped = "nonfinite_reset"                             # the state is poisoned: the next frame starts over
+        elif ceiling is not None and hi > math.log(RUNAWAY_RATIO):  # rare: one pixel is far above its ceiling; is it a region?
+            if int((probe > math.log(RUNAWAY_RATIO)).any(1).sum()) > RUNAWAY_FRAME_FRACTION * h * w:
+                dropped = "runaway_reset"
+        return out, GuardStats(bad_pixels, bad_values, dropped, probe if ceiling is not None else None)
 
     @torch.no_grad()
     def denoise(self, frame):
@@ -345,7 +461,8 @@ class DenoiserEngine:
         if prev is not None and (prev.seq != f.seq or prev.index + 1 != f.index):
             prev, reason = None, "discontinuity"      # a seek / skipped frame: the flow would not match the stored history
         if prev is None and reason is None:
-            reason = "start"
+            reason = self._dropped or "start"         # the guard dropped the history after the previous frame, or this is the first frame
+        self._dropped = None
         use_history = self.temporal and prev is not None
         if use_history:
             history, mask = reproject(prev.out, f.depth[None], f.normal[None], prev.depth, prev.normal, f.flow[None])
@@ -362,14 +479,24 @@ class DenoiserEngine:
         self._run()                                                                              # 4. ONNX Runtime
         times.append(_now())
         out = self._y[..., :fh, :fw].to(torch.float32, copy=True)  # a COPY even for fp32-I/O graphs: the next run overwrites self._y
-        linear = remodulate(out, f.albedo[None], guard, self.eps)                                # 5. remodulation
+        if self.stability_guard:                                                                 # 5. stability guard
+            den = torch.where(guard > 0.5, 1.0, f.albedo[None]) + self.eps                       # A_safe + eps, the factor remodulation multiplies back
+            out, stats = self._limit(out, noisy, den, use_history)
+            times.append(_now())
+            linear = torch.expm1(out) * den                                                      # 6. remodulation (dataset.remodulate, sharing `den`)
+        else:                                                                                    # the unguarded v3.0.0 pipeline
+            stats = GuardStats()
+            times.append(_now())
+            linear = remodulate(out, f.albedo[None], guard, self.eps)
         times.append(_now())
-        if self.temporal:
+        if stats.history_dropped:
+            self._prev, self._dropped = None, stats.history_dropped
+        elif self.temporal:
             self._prev = _Prev(out=out, depth=f.depth[None], normal=f.normal[None], index=f.index, seq=f.seq)
         ms = {k: (times[i + 1] - times[i]) * 1e3 for i, k in enumerate(STAGES)}
         ms["total"] = (times[-1] - times[0]) * 1e3
         return Result(linear=linear[0], log=out[0], mask=mask[0], timings=ms, frame_index=f.index, history_used=use_history, history_reset=reason,
-                      inputs=f)
+                      inputs=f, guard=stats)
 
     def vram_snapshot(self):
         """{'process_gb', 'peak_process_gb', 'device_used_gb', 'device_total_gb'} (process figures from the VramMonitor, sampled if none yet)."""
@@ -388,6 +515,7 @@ def evaluate(engine, seq_dirs, *, log=print):
     import train as T  # the very same display transform and metrics as training
     rec = {"noisy": [], "spatial": [], "full": []}
     timings, nonfinite = [], 0
+    guard = {"nonfinite_pixels": 0, "limited_pixels": 0, "runaway_pixels": 0, "frames_limited": 0, "frames": 0, "max_limited_in_a_frame": 0, "history_drops": 0}
     for seq_dir in seq_dirs:
         t0 = time.perf_counter()
         seq = Sequence(seq_dir, with_ref=True, with_b=True).load_all()
@@ -399,6 +527,15 @@ def evaluate(engine, seq_dirs, *, log=print):
                     fr = seq.frame(t, seed)
                     res = engine.denoise(fr)
                     nonfinite += int((~torch.isfinite(res.linear)).sum()) + int((~torch.isfinite(res.log)).sum())
+                    if mode == "full" and res.guard is not None:
+                        g = res.guard
+                        guard["frames"] += 1
+                        guard["nonfinite_pixels"] += g.nonfinite_pixels
+                        guard["limited_pixels"] += g.limited_pixels
+                        guard["runaway_pixels"] += g.runaway_pixels
+                        guard["frames_limited"] += g.limited_pixels > 0
+                        guard["max_limited_in_a_frame"] = max(guard["max_limited_in_a_frame"], g.limited_pixels)
+                        guard["history_drops"] += g.history_dropped is not None
                     ref = fr.ref.to(engine.device)[None]
                     expo = T.exposure_from_reference(ref)
                     ref_d = T.display(ref, expo)
@@ -413,7 +550,7 @@ def evaluate(engine, seq_dirs, *, log=print):
     engine.set_temporal(True)
     engine.reset_history()
     mean = lambda rows, key: float(np.mean([r[key] for r in rows]))
-    out = {"nonfinite": nonfinite, "timings": timings}
+    out = {"nonfinite": nonfinite, "timings": timings, "guard": guard}
     for name, rows in rec.items():
         f0, f7 = [r for r in rows if r["frame"] == 0], [r for r in rows if r["frame"] == seq.n - 1]
         out[name] = {"psnr": mean(rows, "psnr"), "ssim": mean(rows, "ssim"), "f0": (mean(f0, "psnr"), mean(f0, "ssim")),
@@ -444,6 +581,9 @@ def main():
     print(f"engine: {engine.path.name} {engine.w}x{engine.h} | providers {engine.providers} | torch {torch.__version__}", flush=True)
     res = evaluate(engine, wanted)
     print(f"\nscored {len(wanted)} validation sequence(s), both seeds, Full temporal + Spatial-Only; NaN/Inf values: {res['nonfinite']}")
+    g = res["guard"]
+    print(f"  stability guard (Full temporal, {g['frames']} frames): {g['limited_pixels']} pixel(s) limited to the ceiling in {g['frames_limited']} frame(s) "
+          f"(at most {g['max_limited_in_a_frame']} in one), runaway {g['runaway_pixels']}, non-finite {g['nonfinite_pixels']}, history drops {g['history_drops']}")
     print(f"  {'':14s}{'all frames':>18s}{'frame 0':>18s}{'frame 7':>18s}")
     for name in ("noisy", "spatial", "full"):
         r = res[name]
