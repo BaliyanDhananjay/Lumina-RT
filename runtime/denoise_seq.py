@@ -17,7 +17,9 @@ Output directory:
     compare_XXXX.png, compare.mp4 | compare.gif    side by side 1-SPP input | LuminaRT (--save-compare; MP4 needs ffmpeg on PATH,
                                otherwise, or when ffmpeg fails, a GIF of at most 120 frames and 960 px width is written)
     report.json                paths, resolution, graph / checkpoint metadata, working space, timings, VRAM, history resets (cut /
-                               camera_change / gap), NaN / Inf and negative-radiance counts, exposure, metrics
+                               camera_change / gap / nonfinite_reset / runaway_reset), a status ("ok" | "warning") with its warnings, the
+                               stability counters (non-finite values replaced, pixels limited by the ceiling / run away, largest radiance
+                               written, raw minimum), negative-radiance counts, exposure, metrics
 
 Everything the network sees comes from runtime/denoiser_engine.py (the very same loader, demodulation, warp, mask and remodulation as
 training and validation). The frames are streamed (one decoded frame in flight), so sequences of any length run in constant memory.
@@ -36,7 +38,12 @@ training and validation). The frames are streamed (one decoded frame in flight),
     gives the plain engine behaviour (what runtime/viewer.py and denoiser_engine.py --smoke always use).
   * Non-finite input values are replaced before the network sees them (radiance / albedo / normal / motion -> 0, depth -> far; Cycles
     itself drops NaN samples) and finite extremes are clamped (radiance 1e30: the demodulating division overflows float32 near 1e36;
-    |motion| 1e5 px). A final guard replaces a non-finite output and resets the history, so NaN / Inf never reach a file or the next frame.
+    |motion| 1e5 px). The engine's stability guard (runtime/denoiser_engine.py, v3.0.1) then limits every output that used the history to a
+    ceiling set by the frame's own 1-SPP samples and replaces a non-finite network output by the noisy input (never by a placeholder such as 1e30), dropping the
+    history, so NaN / Inf / runaway values never reach a file or the next frame. What it did is counted in report.json ("stability") and any
+    non-finite value, runaway or corrupt input turns the status into "warning" and is printed at the end of the run. The metrics and PNGs
+    limit what they display to 1e6 radiance (the display transform is saturated far below that, but overflows float32 near 1e19), so one
+    extreme pixel can never turn a whole-run PSNR into nan: such frames are flagged instead.
     Finite pixels (black albedo, emissive surfaces, fireflies, sky at depth 30) take the normal path: black albedo and sky use the
     albedo guard, depth is clamp(Z, 0, 30) / 30, and the motion of a frame that starts a history is never read.
   * The PNGs use ONE exposure for the whole sequence (no flicker): --exposure auto scales the geometric-mean luminance of the first LIT
@@ -82,6 +89,8 @@ PRESETS = {  # name -> (width, height, graph file in checkpoints/): the three st
 DEFAULT_ONNX = ROOT / "checkpoints" / PRESETS["512"][2]
 PROTECTED_DIRS = ("dataset", "checkpoints", "runs")  # outputs are refused here (and in the configured data.dataset_dir)
 RADIANCE_MAX = 1e30  # finite radiance above this is clamped (the demodulating division overflows float32 near 1e36)
+DISPLAY_RADIANCE_MAX = 1e6  # PNGs and metrics show at most this radiance (ACES + sRGB is saturated far below it; its polynomial overflows near 1e19)
+FALLBACK_RADIANCE_MAX = 100.0  # the last-resort fallback for a non-finite output pixel that still reaches this tool: its own input, at most this bright
 FLOW_MAX = 1e5       # |motion| in pixels; anything beyond lies outside every frame anyway
 FLOW_OUT = 1e4       # motion that sends a pixel's history out of the frame: the disocclusion mask is 0 there (see the sky bullet above)
 GIF_MAX_FRAMES, GIF_MAX_WIDTH = 120, 960
@@ -435,6 +444,14 @@ def mean_luminance(rgb):
     return float(luma.clamp(0.0, 1.0).mean())
 
 
+def display_safe(linear):
+    """(linear [3, H, W] limited to what the display transform and the metrics can take, whether anything had to be changed): NaN -> 0, +-Inf and
+    everything above DISPLAY_RADIANCE_MAX -> that, negatives -> 0 (the display clamps at 0 anyway)."""
+    import torch
+    extreme = bool((~torch.isfinite(linear)).any()) or bool((linear > DISPLAY_RADIANCE_MAX).any())
+    return torch.nan_to_num(linear, nan=0.0, posinf=DISPLAY_RADIANCE_MAX, neginf=0.0).clamp(0.0, DISPLAY_RADIANCE_MAX), extreme
+
+
 def write_png(path, rgb8):
     from PIL import Image
     path = Path(path)
@@ -627,7 +644,8 @@ def run(args, engine=None, log=print):
     replaced = {k: 0 for k in ("noisy", "albedo", "normal", "depth", "flow")}
     clamped = bad_out_values = written_nonfinite = background_pixels = 0
     raw_negative = frames_negative = 0
-    raw_min = float("inf")
+    raw_min, max_written = float("inf"), 0.0
+    stab = {"nonfinite_network_pixels": 0, "limited_pixels": 0, "limited_frames": 0, "runaway_pixels": 0, "runaway_frames": [], "extreme_frames": []}
     history_frames, compare_names = [], []
     expo = expo_frame = None
     deferred, late = [], []  # frames of a black start whose PNG / compare panel wait for the exposure to lock: (index, number, linear EXR)
@@ -637,12 +655,12 @@ def run(args, engine=None, log=print):
 
     def show(label, lin, noisy, exposure):
         """denoised_XXXX.png and compare_XXXX.png of one frame at the sequence's exposure (linear [3, H, W] tensors on the engine's device)."""
-        shown = T._uint8(T.display(lin[None], exposure)[0])
+        shown = T._uint8(T.display(display_safe(lin)[0][None], exposure)[0])
         if args.save_png:
             write_png(out / f"denoised_{label:04d}.png", shown)
             written["png"] += 1
         if args.save_compare:
-            image = side_by_side(T._uint8(T.display(noisy[None], exposure)[0]), shown, ("1-SPP input", "LuminaRT"), label)
+            image = side_by_side(T._uint8(T.display(display_safe(noisy)[0][None], exposure)[0]), shown, ("1-SPP input", "LuminaRT"), label)
             image.save(out / f"compare_{label:04d}.png")
             compare_names.append(f"compare_{label:04d}.png")
             written["compare"] += 1
@@ -675,14 +693,33 @@ def run(args, engine=None, log=print):
             res = engine.denoise(frame)
             if res.history_used:
                 history_frames.append(label)
+            g = res.guard    # what the engine's stability guard did to this frame (it has already dropped the history where it says so)
+            if g is not None:
+                bad_out_values += g.nonfinite_values
+                stab["nonfinite_network_pixels"] += g.nonfinite_pixels
+                if g.limited_pixels:
+                    stab["limited_pixels"] += g.limited_pixels
+                    stab["limited_frames"] += 1
+                if g.runaway_pixels:
+                    stab["runaway_pixels"] += g.runaway_pixels
+                    stab["runaway_frames"].append(label)
+                if g.history_dropped:
+                    resets.append({"frame": label, "reason": g.history_dropped, "after_this_frame": True})
+                    if len(resets) <= RESET_LOG_MAX:
+                        log(f"  history reset after frame {label}: {g.history_dropped}")
+                    notes.append(f"frame {label}: " + (f"{g.nonfinite_pixels} non-finite network output pixel(s) replaced by the noisy input" if g.nonfinite_pixels else
+                                                       f"{g.runaway_pixels} pixel(s) ran away (more than {D.RUNAWAY_RATIO:g}x above their ceiling)") +
+                                 "; the history is dropped after this frame")
             linear = res.linear
             bad_lin, bad_log = int((~torch.isfinite(linear)).sum()), int((~torch.isfinite(res.log)).sum())
-            if bad_lin or bad_log:  # the guard: nothing non-finite is written, and a poisoned history is dropped
+            if bad_lin or bad_log:  # the last line of defence (the engine's guard makes this unreachable): nothing non-finite is ever written
                 bad_out_values += bad_lin + bad_log
-                linear = torch.nan_to_num(linear, nan=0.0, posinf=RADIANCE_MAX, neginf=0.0)
+                stab["nonfinite_network_pixels"] += int((~torch.isfinite(linear)).any(0).sum())
+                fallback = torch.nan_to_num(res.inputs.noisy, nan=0.0, posinf=0.0, neginf=0.0).clamp(0.0, FALLBACK_RADIANCE_MAX)
+                linear = torch.where(torch.isfinite(linear), linear, fallback)
                 if bad_log:
                     engine.reset_history()
-                    resets.append({"frame": label, "reason": "non-finite network output"})
+                    resets.append({"frame": label, "reason": "nonfinite_reset", "after_this_frame": True})
                 notes.append(f"frame {label}: {bad_lin + bad_log} non-finite output value(s) replaced")
             lowest = float(linear.min())
             raw_min = min(raw_min, lowest)
@@ -690,13 +727,14 @@ def run(args, engine=None, log=print):
                 raw_negative += int((linear < 0.0).sum())
                 frames_negative += 1
                 linear = linear.clamp(min=0.0)  # the history (res.log) is untouched; display() clamps at 0 as well, so PNGs and metrics do not change
+            max_written = max(max_written, float(linear.max()))
             timings.append(res.timings)
 
             if expo is None:  # the exposure: a number as given, or the first LIT frame's denoised geometric-mean luminance at mid grey
                 if args.exposure != "auto":
                     expo = torch.tensor(float(args.exposure), device=linear.device).view(1, 1, 1, 1)
                 elif mean_luminance(res.inputs.noisy) > LIT_LUMINANCE:
-                    expo, expo_frame = T.exposure_from_reference(linear[None]), label
+                    expo, expo_frame = T.exposure_from_reference(display_safe(linear)[0][None]), label
             waiting = expo is None and (args.save_png or args.save_compare)  # a black start: its PNG / compare panel follow once the exposure locks
             if args.save_exr or waiting:
                 arr = linear.permute(1, 2, 0).contiguous().cpu().numpy()
@@ -720,8 +758,12 @@ def run(args, engine=None, log=print):
                 ref_d = T.display(refg, e)
                 row = {"frame": label}
                 for name, lin in (("noisy", res.inputs.noisy), ("denoised", linear)):
-                    d = T.display(lin[None], e)
+                    shown_lin, extreme = display_safe(lin)
+                    d = T.display(shown_lin[None], e)
                     row[name] = {"psnr": float(T.psnr(d, ref_d)[0]), "ssim": float(T.ssim(d, ref_d)[0])}
+                    if extreme and name == "denoised":
+                        row["extreme_values"] = True    # something above 1e6 or non-finite was limited for this score: never hidden
+                        stab["extreme_frames"].append(label)
                 scores.append(row)
             wall.append((time.perf_counter() - t0) * 1e3)
             if t % step == 0 or t == info.n - 1:
@@ -753,12 +795,30 @@ def run(args, engine=None, log=print):
                    "frames_scored": len(scores), "noisy": {"psnr": mean("noisy", "psnr"), "ssim": mean("noisy", "ssim")},
                    "denoised": {"psnr": mean("denoised", "psnr"), "ssim": mean("denoised", "ssim")}, "per_frame": scores}
     totals = [x["total"] for x in timings]
+    resets_by_reason = {k: sum(1 for r in resets if r["reason"] == k) for k in ("cut", "camera_change", "gap", "nonfinite_reset", "runaway_reset")}
+    warnings = []
+    if sum(replaced.values()):
+        warnings.append(f"{sum(replaced.values())} non-finite input value(s) were replaced before the network saw them (nan_inf.input_values_replaced)")
+    if stab["nonfinite_network_pixels"]:
+        warnings.append(f"{stab['nonfinite_network_pixels']} pixel(s) of the network output were non-finite and were replaced by the noisy input; "
+                        f"the history was dropped after such a frame ({resets_by_reason['nonfinite_reset']} time(s))")
+    if stab["runaway_pixels"]:
+        warnings.append(f"{stab['runaway_pixels']} pixel(s) in {len(stab['runaway_frames'])} frame(s) ran away (more than {D.RUNAWAY_RATIO:g}x above their "
+                        f"ceiling): frame(s) {stab['runaway_frames'][:RESET_LOG_MAX]}{' ...' if len(stab['runaway_frames']) > RESET_LOG_MAX else ''}")
+    if written_nonfinite:
+        warnings.append(f"{written_nonfinite} non-finite value(s) were written to the EXR files")
+    if stab["extreme_frames"]:
+        warnings.append(f"frame(s) {stab['extreme_frames'][:RESET_LOG_MAX]}: values above {DISPLAY_RADIANCE_MAX:g} radiance or non-finite were limited for the metrics")
+    if not engine.stability_guard:
+        warnings.append("the engine's stability guard is switched off (stability_guard=False): this is the unguarded v3.0.0 behaviour")
+    status = "warning" if warnings else "ok"
     report = {
         "tool": "runtime/denoise_seq.py", "input_dir": str(info.dir), "output_dir": str(out), "frames": info.n,
         "frame_numbers": info.labels, "resolution": {"width": info.width, "height": info.height}, "working_space": working_space,
         "graph": graph, "execution_provider": engine.providers[0], "providers_registered": engine.providers,
         "precision": engine.precision, "mode": mode,
         "cut_frames": {"frame_numbers": [info.labels[i] for i in cuts], "file_indices": cuts}, "frame_number_gaps": gaps,
+        "status": status, "warnings": warnings,
         "history_resets": resets,
         "frames_using_history": history_frames, "sky_history": args.sky_history, "background_pixels_without_history": background_pixels,
         "timing_ms": {"engine_total_per_frame": stats(totals), "ort_kernels_per_frame": stats([x["denoise"] for x in timings]),
@@ -768,6 +828,20 @@ def run(args, engine=None, log=print):
         "nan_inf": {"input_values_replaced": replaced, "input_values_replaced_total": int(sum(replaced.values())),
                     "input_finite_values_clamped": clamped, "network_output_values_replaced": bad_out_values,
                     "nonfinite_values_in_written_exr": written_nonfinite},
+        "stability": {
+            "guard": {"enabled": bool(engine.stability_guard), "ceiling_window_px": D.CEILING_WINDOW, "ceiling_floor_radiance": D.CEILING_FLOOR,
+                      "runaway_ratio": D.RUNAWAY_RATIO, "runaway_frame_fraction": D.RUNAWAY_FRAME_FRACTION,
+                      "note": "ceiling_limited_*: an output pixel was held to the brightest 1-SPP sample of its own frame within +-4 px (per channel, "
+                              "demodulated; nothing at or below ceiling_floor_radiance is touched): routine for HDR highlights, not an error. "
+                              "runaway_clamped_*: the network's raw output was more than runaway_ratio x above that ceiling (a warning). "
+                              "nonfinite_*: NaN / Inf values, counted where they were found; none is ever written."},
+            "nonfinite_input_replaced": int(sum(replaced.values())),
+            "nonfinite_network_replaced": stab["nonfinite_network_pixels"],
+            "ceiling_limited_pixels": stab["limited_pixels"], "ceiling_limited_frames": stab["limited_frames"],
+            "runaway_clamped_pixels": stab["runaway_pixels"], "runaway_frames": stab["runaway_frames"],
+            "nonfinite_written_exr": written_nonfinite,
+            "max_written_radiance": max_written, "min_raw_radiance": raw_min,
+            "history_resets": resets_by_reason},
         "linear_output": {"raw_negative_values": raw_negative, "raw_min_radiance": raw_min, "frames_with_negative_values": frames_negative,
                           "clamped_to_zero": True,
                           "note": "the remodulated radiance (exp(out) - 1) * albedo can dip below zero in dark regions; the linear output "
@@ -787,15 +861,20 @@ def run(args, engine=None, log=print):
     _atomic_json(out / "report.json", report)
     el = report["timing_ms"]["engine_total_per_frame"]
     log(f"done: {info.n} frame(s) in {report['timing_ms']['run_seconds']:.1f} s | engine {el['mean']:.1f} ms mean / {el['median']:.1f} median / "
-        f"{el['p95']:.1f} p95 per frame | NaN/Inf written: {written_nonfinite} (input values replaced: {sum(replaced.values())})" +
+        f"{el['p95']:.1f} p95 per frame | NaN/Inf written: {written_nonfinite} (input values replaced: {sum(replaced.values())}, network pixels "
+        f"replaced: {stab['nonfinite_network_pixels']}) | largest radiance written: {max_written:.4g}" +
         (f" | negative radiance clamped to 0: {raw_negative} value(s), min {raw_min:.3f}" if raw_negative else "") +
-        f" | report: {out / 'report.json'}")
+        f" | status: {status} | report: {out / 'report.json'}")
     if metrics:
+        flagged = stab["extreme_frames"]
         log(f"metrics vs {metrics['frames_scored']} reference frame(s): PSNR {metrics['noisy']['psnr']:.2f} -> {metrics['denoised']['psnr']:.2f} dB, "
-            f"SSIM {metrics['noisy']['ssim']:.3f} -> {metrics['denoised']['ssim']:.3f}")
+            f"SSIM {metrics['noisy']['ssim']:.3f} -> {metrics['denoised']['ssim']:.3f}" +
+            (f" | FLAGGED frame(s) {flagged[:RESET_LOG_MAX]}: extreme values were limited for the score" if flagged else ""))
     for n in notes:
         if n not in announced:
             log(f"note: {n}")
+    for w in warnings:
+        log(f"WARNING: {w}")
     return report
 
 

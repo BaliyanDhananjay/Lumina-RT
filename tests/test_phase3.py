@@ -2,7 +2,7 @@
 
 Usage (from the project root):  RT\\Scripts\\python.exe tests\\test_phase3.py
 Needs the rendered dataset (validation references for every frame, data_gen/add_val_references.py) and a CUDA GPU for the
-fp16 and command-line tests.
+fp16 and command-line tests; the tests that read dataset/ are skipped (with the reason) in a code-only clone that does not have it.
 """
 import contextlib
 import functools
@@ -30,6 +30,9 @@ from model import LuminaRTNet  # noqa: E402
 from warping import warp  # noqa: E402
 
 CFG = yaml.safe_load((ROOT / "configs" / "default.yaml").read_text())
+DATASET_DIR = ROOT / CFG["data"]["dataset_dir"]  # an absolute dataset_dir in the config is kept as it is
+HAVE_DATASET = all(any((DATASET_DIR / split).glob("seq_*")) for split in ("train", "val"))
+NEED_DATASET = "needs the rendered dataset/ (train/ and val/ sequences, see data_gen/generate_dataset.py)"
 CUDA = torch.cuda.is_available()
 DEVICE = "cuda" if CUDA else "cpu"
 
@@ -98,6 +101,7 @@ class TestDisplayTransformAndMetrics(unittest.TestCase):
         torch.testing.assert_close(T.psnr(x, y).double(), torch.tensor(want), rtol=1e-5, atol=1e-4)
         self.assertEqual(float(T.psnr(x, x)[0]), 100.0)
 
+    @unittest.skipUnless(HAVE_DATASET, NEED_DATASET)
     def test_ssim_matches_an_independent_scipy_implementation_on_real_frames(self):
         s = val_seq(0)
         eps = CFG["data"]["epsilon"]
@@ -166,6 +170,7 @@ def reference_loss(model, crit, batch, tbptt):
     return loss
 
 
+@unittest.skipUnless(HAVE_DATASET, NEED_DATASET)
 class TestUnroll(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(0)
@@ -339,6 +344,7 @@ class TestRelativeL2(unittest.TestCase):
         self.assertAlmostEqual(got[0.25][0], 38384.7, delta=1.0)
         self.assertAlmostEqual(got[0.01][1] / got[0.25][1], 13.0, places=3)  # loss and gradient shrink by (0.01 + 0.25) / (0.01 + 0.01)
 
+    @unittest.skipUnless(HAVE_DATASET, NEED_DATASET)
     def test_profile_and_the_off_state_of_the_combined_loss(self):
         prof = CFG["finetune"]["unbiased"]
         self.assertEqual((prof["epochs"], prof["learning_rate"], prof["rel_l2_eps"], prof["target_clamp"]), (15, 1e-4, 0.01, 100.0))
@@ -402,6 +408,7 @@ class TestNoise2NoisePairing(unittest.TestCase):
         self.assertGreater(float(own["radiance_rel_l2"]), 0.05)
         self.assertGreater(float(own["temporal"]), 0.1)                               # (b, a) is not (a, b)'s own history
 
+    @unittest.skipUnless(HAVE_DATASET, NEED_DATASET)
     def test_unroll_hands_the_loss_the_two_streams_in_order(self):
         calls = []
 
@@ -475,6 +482,7 @@ class TestGradientAccumulation(unittest.TestCase):
         self.assertEqual(T.window_sizes(3, 1), [1, 1, 1])
         self.assertEqual(T.window_sizes(2, 4), [2])
 
+    @unittest.skipUnless(HAVE_DATASET, NEED_DATASET)
     def test_accumulated_gradients_equal_one_effective_batch_including_the_partial_window(self):
         torch.manual_seed(0)
         model = LuminaRTNet.from_config(CFG["model"])
@@ -579,6 +587,7 @@ class TestProfiles(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
+@unittest.skipUnless(HAVE_DATASET, NEED_DATASET)
 class TestValidation(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -656,6 +665,7 @@ class TestValidationMetricValues(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
+@unittest.skipUnless(HAVE_DATASET, NEED_DATASET)
 class TestValidationReferences(unittest.TestCase):
     def test_every_frame_has_a_reference_aligned_with_its_frame(self):
         eps = CFG["data"]["epsilon"]
@@ -737,6 +747,7 @@ class TestTrainCommandLine(unittest.TestCase):
                "--limit-train", "4", "--limit-val", "2", "--batch-size", "2", "--epochs", "2", "--workers", "2", *extra]
         return subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT, timeout=900)
 
+    @unittest.skipUnless(HAVE_DATASET, NEED_DATASET)
     def test_stop_after_refuse_to_clobber_and_resume(self):
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)

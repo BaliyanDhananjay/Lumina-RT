@@ -24,6 +24,10 @@ import time
 
 import bpy
 
+# Blender's embedded Python (3.13) ignores PYTHONDONTWRITEBYTECODE, which the bridge sets, so it is said here, BEFORE the repo's data_gen helpers are
+# imported: otherwise every export leaves cpython-313 .pyc files in the repository's data_gen/__pycache__.
+sys.dont_write_bytecode = True
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "data_gen"))
 import generate_scenes  # noqa: E402

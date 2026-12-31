@@ -363,7 +363,7 @@ class ViewerApp:
             imgui.text(f"Denoiser     {tm['denoise']:6.2f} ms   (ORT kernels)")
             imgui.text(f"Frame total  {tm['total']:6.2f} ms   = {1000.0 / tm['total']:5.1f} FPS")
             imgui.text_disabled(f"  upload {tm['upload']:.1f} | demod {tm['demod']:.1f} | warp+mask {tm['warp_mask']:.1f}")
-            imgui.text_disabled(f"  pack {tm['pack']:.1f} | remod {tm['remod']:.1f}   (ms)")
+            imgui.text_disabled(f"  pack {tm['pack']:.1f} | guard {tm['guard']:.1f} | remod {tm['remod']:.1f}   (ms)")
             imgui.text(f"Frame {r.frame_index}  {hist}")
         imgui.text(f"UI loop      {imgui.get_io().framerate:6.1f} FPS")
         v = e.vram_snapshot()
