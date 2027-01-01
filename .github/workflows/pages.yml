@@ -2,7 +2,7 @@ name: Deploy LuminaRT Pages
 
 on:
   push:
-    branches: [v3.2-pages]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -14,10 +14,10 @@ concurrency:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/v3.2-pages'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Verify static bundle
         run: |
           python3 - <<'PY'
@@ -34,7 +34,7 @@ jobs:
           for frame in report['frame_numbers']:
               assert all((root / 'dog' / f'{kind}_{frame:04d}.webp').is_file() for kind in ('noisy', 'denoised'))
           PY
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: pages
 
@@ -48,5 +48,5 @@ jobs:
       name: github-pages
       url: ${{ steps.publish.outputs.page_url }}
     steps:
-      - uses: actions/deploy-pages@v4
+      - uses: actions/deploy-pages@v5
         id: publish
