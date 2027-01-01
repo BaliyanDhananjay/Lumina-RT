@@ -681,6 +681,20 @@ class TestRunPolicies(unittest.TestCase):
                 self.assertIn(expected, S.encode_mp4("ffmpeg", self.tmp, names, 24.0))
             self.assertEqual([p.name for p in self.tmp.glob("compare*") if not p.name.startswith("compare_0")], [])
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg on PATH for a live MP4 encode")
+    def test_live_mp4_decodes_every_listed_frame_in_order(self):
+        names = self.compare_pngs([8, 5, 6], size=(63, 31))
+        self.compare_pngs([7, 99], size=(63, 31))
+        ffmpeg = shutil.which("ffmpeg")
+        self.assertEqual(S.write_compare_animation(self.tmp, names, 24.0, ffmpeg=ffmpeg), ("compare.mp4", []))
+        decoded = subprocess.run([ffmpeg, "-v", "error", "-xerror", "-i", str(self.tmp / "compare.mp4"),
+                                  "-map", "0:v:0", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"],
+                                 capture_output=True, timeout=30)
+        self.assertEqual(decoded.returncode, 0, decoded.stderr)
+        self.assertEqual(len(decoded.stdout), 3 * 32 * 64 * 3)
+        frames = np.frombuffer(decoded.stdout, dtype=np.uint8).reshape((3, 32, 64, 3))
+        np.testing.assert_allclose(frames[:, 16, 32, 0], [0, 30, 60], atol=4)
+
     def test_ffmpeg_output_with_undecodable_bytes_is_reported_instead_of_raised(self):
         names = self.compare_pngs([0, 1])
         real_run = subprocess.run
