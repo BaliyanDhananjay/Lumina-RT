@@ -1,5 +1,6 @@
 # virtual environment
 RT/
+.venv-deploy/
 
 # python
 __pycache__/
@@ -10,11 +11,13 @@ __pycache__/
 dataset/
 dataset_test/
 *.exr
+dist/
 
 # blender
 *.blend
 *.blend1
 *.blend@
+!pages/samples/dog_runs_tree_120f.blend
 
 # training artifacts
 checkpoints/
@@ -23,6 +26,7 @@ lightning_logs/
 *.pt
 *.pth
 *.onnx
+!pages/models/luminart_512_fp16.onnx
 
 # OS / editor
 .DS_Store

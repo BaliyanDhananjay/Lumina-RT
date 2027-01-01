@@ -29,7 +29,7 @@ jobs:
           for index, name in enumerate(files) if name]; tmp.cleanup()"
       - name: Verify local artifacts are not tracked
         run: |
-          $tracked = git ls-files -- uv.toml RT dataset checkpoints runs '*.onnx'
+          $tracked = git ls-files -- uv.toml RT dataset checkpoints runs '*.onnx' ':(exclude,literal)pages/models/luminart_512_fp16.onnx'
           if ($LASTEXITCODE -ne 0 -or $tracked) { throw "Unexpected tracked local artifacts: $tracked" }
       - name: Run CPU tests
         run: python -m unittest discover -s tests
