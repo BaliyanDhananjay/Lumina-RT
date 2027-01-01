@@ -251,6 +251,25 @@
           <span class="legend-hint muted">Space play &middot; Left / Right step (Shift: 10) &middot; Home / End &middot; 1 2 4 zoom &middot; L loop</span>
         </div>
       </div>
+      <section id="panel-report" class="pop pop-report" hidden aria-label="Report">
+        <div id="health-panel" class="health"><p class="muted">The run's report.json appears here.</p></div>
+        <ul id="report-warnings" class="warn-list" hidden></ul>
+      </section>
+      <section id="panel-export" class="pop pop-export" hidden aria-label="Export">
+        <div id="downloads" class="downloads">
+          <a id="download-exrs" class="dl" rel="noopener" hidden>Denoised EXRs (.zip)</a>
+          <a id="download-pngs" class="dl" rel="noopener" hidden>Denoised PNGs (.zip)</a>
+          <a id="download-video" class="dl" rel="noopener" hidden>compare video</a>
+          <a id="download-report" class="dl" rel="noopener" hidden>report.json</a>
+          <a id="download-passes" class="dl" rel="noopener" hidden>Kept passes (.zip)</a>
+          <p id="downloads-empty" class="muted">Downloads appear when a job is done.</p>
+          <p id="video-hint" class="hint" hidden>No video: install ffmpeg for MP4 (a GIF is written for up to 120 frames). Playback in the studio needs neither.</p>
+        </div>
+        <div class="job-actions">
+          <button id="btn-new-job" class="btn btn-primary" type="button">New</button>
+          <button id="btn-delete" class="btn btn-quiet" type="button" hidden>Delete job &amp; temp files</button>
+        </div>
+      </section>
     </div>
 
     <div class="dock">
@@ -258,25 +277,6 @@
       <button id="btn-export" class="dock-btn" type="button" aria-expanded="false" aria-controls="panel-export"><span class="dock-title">Export</span><span class="dock-plus" aria-hidden="true"></span></button>
       <button id="btn-log" class="dock-btn" type="button" aria-expanded="false" aria-controls="log-drawer"><span class="dock-title">Log</span><span class="dock-plus" aria-hidden="true"></span></button>
     </div>
-    <section id="panel-report" class="pop pop-report" hidden aria-label="Report">
-      <div id="health-panel" class="health"><p class="muted">The run's report.json appears here.</p></div>
-      <ul id="report-warnings" class="warn-list" hidden></ul>
-    </section>
-    <section id="panel-export" class="pop pop-export" hidden aria-label="Export">
-      <div id="downloads" class="downloads">
-        <a id="download-exrs" class="dl" rel="noopener" hidden>Denoised EXRs (.zip)</a>
-        <a id="download-pngs" class="dl" rel="noopener" hidden>Denoised PNGs (.zip)</a>
-        <a id="download-video" class="dl" rel="noopener" hidden>compare video</a>
-        <a id="download-report" class="dl" rel="noopener" hidden>report.json</a>
-        <a id="download-passes" class="dl" rel="noopener" hidden>Kept passes (.zip)</a>
-        <p id="downloads-empty" class="muted">Downloads appear when a job is done.</p>
-        <p id="video-hint" class="hint" hidden>No video: install ffmpeg for MP4 (a GIF is written for up to 120 frames). Playback in the studio needs neither.</p>
-      </div>
-      <div class="job-actions">
-        <button id="btn-new-job" class="btn btn-primary" type="button">New</button>
-        <button id="btn-delete" class="btn btn-quiet" type="button" hidden>Delete job &amp; temp files</button>
-      </div>
-    </section>
   </section>
 </main>
 

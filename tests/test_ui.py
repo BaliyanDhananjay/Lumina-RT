@@ -1470,6 +1470,24 @@ class TestQueueAndCancel(UIMixin, unittest.TestCase):
         self.assertEqual(ui.request("GET", f"/api/jobs/{a}").status, 404)
         self.assertEqual(ui.request("POST", f"/api/jobs/{a}/cancel").status, 404)
 
+    def test_posix_kill_signals_the_process_group(self):
+        proc = mock.Mock(pid=1234, **{"poll.return_value": None})
+        with mock.patch.object(W.os, "name", "posix"), mock.patch.object(W.os, "getpgid", return_value=5678, create=True) as group, \
+                mock.patch.object(W.os, "killpg", create=True) as kill, mock.patch.object(W.signal, "SIGKILL", 9, create=True):
+            W.kill_tree(proc)
+        group.assert_called_once_with(proc.pid)
+        kill.assert_called_once_with(5678, 9)
+        proc.kill.assert_not_called()
+
+    def test_posix_kill_falls_back_to_the_child_when_group_signal_fails(self):
+        for error in (ProcessLookupError, PermissionError):
+            with self.subTest(error=error):
+                proc = mock.Mock(pid=1234, **{"poll.return_value": None})
+                with mock.patch.object(W.os, "name", "posix"), mock.patch.object(W.os, "getpgid", return_value=5678, create=True), \
+                    mock.patch.object(W.os, "killpg", side_effect=error, create=True), mock.patch.object(W.signal, "SIGKILL", 9, create=True):
+                    W.kill_tree(proc)
+                proc.kill.assert_called_once_with()
+
     def test_cancel_and_delete_are_refused_in_the_wrong_state(self):
         ui = self.make_ui(stand_in=True)
         slow = ui.submit(sequence_zip(), "slow.zip")
@@ -2151,6 +2169,13 @@ class TestStaticAssets(UIMixin, unittest.TestCase):
         looked_up = set(re.findall(r"\$\(\s*['\"]([\w-]+)['\"]\s*\)", self.js_no_comments))
         self.assertGreater(len(looked_up), 60)
         self.assertEqual(sorted(looked_up - page_ids), [], "$('id') lookups that index.html cannot answer (a null that would throw at run time)")
+
+    def test_results_panels_share_studio_space_without_overlaying_controls(self):
+        studio = self.html.split('<div class="studio">', 1)[1].split('<div class="dock">', 1)[0]
+        for panel in ("panel-report", "panel-export"):
+            self.assertIn(f'id="{panel}"', studio)
+        self.assertIn("document.querySelector('.studio').appendChild(drawer)", self.js_no_comments)
+        self.assertRegex(self.css, r"\.studio \.pop, \.studio \.log-drawer\s*\{[^}]*position:\s*static")
 
     def test_the_real_server_serves_the_real_assets_with_the_token_substituted(self):
         ui = self.make_ui(static=False)                                      # no fixture page: the files of runtime/web_static

@@ -166,8 +166,11 @@ def kill_tree(proc):
     if os.name == "nt":
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=30)
     else:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
+        try:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                proc.kill()
 
 
 def remove_tree(path, attempts=40, delay=0.25):

@@ -1,0 +1,11 @@
+[project]
+name = "luminart"
+version = "3.1.0"
+description = "Temporal denoising for path-traced render sequences"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+
+[project.urls]
+Repository = "https://github.com/BaliyanDhananjay/Lumina-RT"
+Issues = "https://github.com/BaliyanDhananjay/Lumina-RT/issues"

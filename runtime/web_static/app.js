@@ -2570,7 +2570,10 @@
       Object.keys(VIEW_ID).forEach(function (key) { if (key !== VW.current) { setViewState(key, 'idle'); } });
     }, 420);
     $('jobbar').hidden = name === 'landing';
-    $('log-drawer').hidden = name === 'landing';
+    const drawer = $('log-drawer');
+    drawer.hidden = name === 'landing';
+    if (name === 'results') { document.querySelector('.studio').appendChild(drawer); }
+    else { document.querySelector('main').after(drawer); }
     document.body.classList.toggle('has-log', name !== 'landing');
     if (name === 'landing') { toggleLog(false); }
     togglePanel(null, false);
@@ -2614,12 +2617,14 @@
   function toggleLog(force) {
     const drawer = $('log-drawer');
     const open = force === undefined ? drawer.dataset.open !== '1' : !!force;
+    if (open && VW.current === 'results') { togglePanel(null, false); }
     drawer.dataset.open = open ? '1' : '0';
     document.body.classList.toggle('log-open', open);
     ['log-toggle', 'btn-log'].forEach(function (id) { $(id).setAttribute('aria-expanded', open ? 'true' : 'false'); });
     if (LIVE) { LIVE.setShift(open && window.innerWidth >= 1100 ? -Math.min(230, window.innerWidth * 0.16) : 0); }      // the figure steps aside for the drawer
     placeLog();
     if (open) { const box = $('log'); box.scrollTop = box.scrollHeight; }
+    if (VW.current === 'results') { layout(); }
   }
 
   // the log drawer sits just above the telemetry strip (or the dock), whatever height that has
@@ -2630,12 +2635,16 @@
   }
 
   function togglePanel(name, force) {
+    let changed = false;
     ['report', 'export'].forEach(function (key) {
       const panel = $('panel-' + key);
       const open = key === name ? (force === undefined ? panel.hidden : !!force) : false;
+      if (open && $('log-drawer').dataset.open === '1') { toggleLog(false); }
+      changed = changed || panel.hidden === open;
       panel.hidden = !open;
       $('btn-' + key).setAttribute('aria-expanded', open ? 'true' : 'false');
     });
+    if (changed && VW.current === 'results') { layout(); }
   }
 
   function toggleSettings(force) {
@@ -2970,7 +2979,7 @@
       if (ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom) { closeLimits(); }
     });
     document.addEventListener('pointerdown', function (ev) {                 // a click outside the report / export panel closes it
-      if (ev.target && ev.target.closest && !ev.target.closest('.pop, .dock')) { togglePanel(null, false); }
+      if (ev.target && ev.target.closest && !ev.target.closest('.pop, .dock, .studio-main, .log-drawer')) { togglePanel(null, false); }
     });
     $('btn-start').addEventListener('click', startUpload);
     $('btn-cancel').addEventListener('click', cancelJob);
