@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#09090b">
+  <meta name="description" content="An outdoor LuminaRT render study and a locally running browser EXR denoiser.">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; media-src 'self'; worker-src 'self' blob:; base-uri 'none'; form-action 'none'">
+  <title>Oak Track | LuminaRT</title>
+  <link rel="icon" href="mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="stage.css">
+  <script type="module" src="studio.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="play-icon" viewBox="0 0 24 24"><path d="M6 4a1 1 0 0 1 1.55-.84l13 8a1 1 0 0 1 0 1.68l-13 8A1 1 0 0 1 6 20z"/></symbol>
+    <symbol id="pause-icon" viewBox="0 0 24 24"><rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/></symbol>
+    <symbol id="upload-icon" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5m5-5v12"/></symbol>
+    <symbol id="download-icon" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4m4-3 5 5 5-5m-5 5V3"/></symbol>
+    <symbol id="external-icon" viewBox="0 0 24 24"><path d="M15 3h6v6m0-6-9 9m6 1v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></symbol>
+    <symbol id="compare-icon" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M12 3v18"/></symbol>
+    <symbol id="film-icon" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="2"/><path d="M7 2v20M17 2v20M2 12h20M2 7h5m-5 10h5m10 0h5M17 7h5"/></symbol>
+    <symbol id="stop-icon" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></symbol>
+    <symbol id="reset-icon" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 1 2.7 6.4M3 12V6m0 6h6"/></symbol>
+  </svg>
+  <canvas id="ambience" aria-hidden="true"></canvas>
+  <header class="topbar">
+    <div class="top-inner">
+      <div class="wordmark"><img src="mark.svg" alt="" width="26" height="26"><strong>LuminaRT</strong><span> / Render Lab</span></div>
+      <div class="top-links"><span class="private"><i></i> On-device</span><a href="https://github.com/BaliyanDhananjay/Lumina-RT/tree/v3.1.0">Local Studio <svg><use href="#external-icon"/></svg></a></div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <div class="heading">
+      <div>
+        <p class="eyebrow">SCENE STUDY 01 <span></span> OUTDOOR</p>
+        <h1>Oak Track</h1>
+        <p class="lede">A dog running around an oak. Rendered in Blender Cycles at 1 sample per pixel.</p>
+      </div>
+      <div class="take-meta" aria-label="Source clip details"><b>120 FRAMES</b><span>512 &times; 512 <i></i> 24 FPS</span></div>
+    </div>
+
+    <div class="studio">
+      <section class="viewer" aria-label="Comparison studio">
+        <div class="viewer-head">
+          <div class="take"><svg><use href="#compare-icon"/></svg><b id="sequence-name">Oak Track &middot; demo</b></div>
+          <div class="segment view-switch" role="group" aria-label="View">
+            <button id="wipe-tab" type="button" aria-pressed="true"><svg><use href="#compare-icon"/></svg> Wipe</button>
+            <button id="clip-tab" type="button" aria-pressed="false"><svg><use href="#film-icon"/></svg> Full clip</button>
+          </div>
+        </div>
+        <div class="viewer-body" id="wipe-view">
+          <div class="viewport">
+            <span class="view-label left"><i></i> 1-SPP</span>
+            <span class="view-label right"><i></i> LUMINART</span>
+            <div class="picture" id="picture">
+              <div class="layer"><img id="after" src="dog/denoised_0045.webp" alt="LuminaRT denoised dog animation"></div>
+              <div class="layer before"><img id="before" src="dog/noisy_0045.webp" alt="Original 1-SPP dog animation"></div>
+              <div class="divider" aria-hidden="true"><span>&#8249; &#8250;</span></div>
+              <input id="wipe" class="wipe" type="range" min="0" max="100" value="38" aria-label="Compare noisy and denoised frame">
+            </div>
+            <span class="stage-corner lower-left"></span><span class="stage-corner lower-right"></span>
+          </div>
+          <div class="transport">
+            <button id="play" class="icon-button" type="button" title="Play" aria-label="Play"><svg><use href="#play-icon"/></svg></button>
+            <div class="segment" role="group" aria-label="Playback speed">
+              <button data-fps="12" type="button" aria-pressed="false">12</button>
+              <button data-fps="24" type="button" aria-pressed="true">24 fps</button>
+            </div>
+            <span class="spacer"></span>
+            <div class="segment" role="group" aria-label="Zoom">
+              <button data-zoom="1" type="button" aria-pressed="true">1&times;</button>
+              <button data-zoom="2" type="button" aria-pressed="false">2&times;</button>
+              <button data-zoom="4" type="button" aria-pressed="false">4&times;</button>
+            </div>
+            <button id="save-frame" type="button" class="icon-button" title="Download denoised PNG" aria-label="Download denoised PNG"><svg><use href="#download-icon"/></svg></button>
+          </div>
+          <div class="timeline">
+            <div class="track" id="track"><input id="scrub" type="range" min="0" max="35" value="0" aria-label="Frame timeline"><span class="cut" id="cut" title="Camera cut at frame 61"></span></div>
+            <div class="time-caption"><span id="frame-label">045 / 080</span><span id="cut-label">CUT AT 061</span></div>
+          </div>
+        </div>
+        <div id="clip-view" class="clip-view" hidden>
+          <video id="clip" controls playsinline preload="none" aria-label="Full five-second side-by-side comparison"></video>
+          <div class="clip-caption"><span>1-SPP / LUMINART</span><span>5.00 s &middot; 24 fps</span></div>
+        </div>
+        <p id="viewer-error" class="alert" role="alert" hidden></p>
+      </section>
+
+      <aside class="rail">
+        <section class="rail-section" aria-labelledby="denoise-title">
+          <p class="eyebrow">ON-DEVICE PROCESSING</p>
+          <h2 id="denoise-title">Denoise an EXR sequence</h2>
+          <div class="drop" id="drop-zone"><svg><use href="#upload-icon"/></svg><div><b>Drop an EXR ZIP</b><span>512 &times; 512 &middot; up to 100 MB</span></div><button id="choose" type="button" class="quiet">Browse</button></div>
+          <input id="file-input" type="file" accept=".zip,application/zip" hidden>
+          <div class="compute"><label for="backend">Compute</label><select id="backend"><option value="auto">Auto (WebGPU &rarr; WASM)</option><option value="wasm">WASM (1 thread)</option></select></div>
+          <button id="try-sample" type="button" class="primary"><svg><use href="#play-icon"/></svg> Test sample dog EXRs</button>
+          <div id="job" class="job" hidden>
+            <p role="status" aria-live="polite" id="status"></p>
+            <progress id="progress" aria-label="Frames denoised" max="6" value="0"></progress>
+            <button id="cancel" type="button" class="quiet"><svg><use href="#stop-icon"/></svg> Cancel</button>
+          </div>
+          <p class="small">Files stay in this tab. Linear Rec.709 scanline EXR (ZIP, ZIPS or NONE) plus bridge <code>meta.json</code>.</p>
+          <button id="back-demo" type="button" class="quiet" hidden><svg><use href="#reset-icon"/></svg> Back to Oak Track</button>
+        </section>
+
+        <section class="rail-section measured" aria-labelledby="metrics-title">
+          <p class="eyebrow">4 FRAMES / 32-SPP REFERENCE</p>
+          <h2 id="metrics-title">Render measurements</h2>
+          <dl class="metrics"><div><dt>PSNR</dt><dd id="psnr">&hellip;</dd></div><div><dt>SSIM</dt><dd id="ssim">&hellip;</dd></div></dl>
+          <p class="small">Trained on 200 indoor Linear Rec.709 rooms. This sunlit dog run is an out-of-distribution stress test.</p>
+        </section>
+
+        <section class="rail-section files" aria-labelledby="files-title">
+          <h2 id="files-title">Test files</h2>
+          <a href="samples/dog_runs_tree_120f.blend" download><span>Oak Track <small>.blend</small></span><svg><use href="#download-icon"/></svg></a>
+          <a href="samples/dog_exr_6f.zip" download><span>Six dog EXRs <small>.zip</small></span><svg><use href="#download-icon"/></svg></a>
+          <a href="samples/make_dog_tree_scene.py" download><span>Scene generator <small>.py</small></span><svg><use href="#download-icon"/></svg></a>
+          <a class="colab" href="https://colab.research.google.com/github/BaliyanDhananjay/Lumina-RT/blob/main/notebooks/LuminaRT_Colab.ipynb"><span>Run .blend in Google Colab</span><svg><use href="#external-icon"/></svg></a>
+          <p class="small">Cycles needs Blender: use Colab (GPU subject to quota) or Local Studio for .blend rendering.</p>
+        </section>
+      </aside>
+    </div>
+
+    <footer><span>OAK TRACK &middot; LUMINART</span><a href="dog/report.json">Measured demo report <svg><use href="#external-icon"/></svg></a></footer>
+  </main>
+</body>
+</html>

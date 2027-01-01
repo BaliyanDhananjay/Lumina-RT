@@ -1,0 +1,52 @@
+name: Deploy LuminaRT Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: luminart-pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Verify static bundle
+        run: |
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          root = Path('pages')
+          paths = [path for path in root.rglob('*') if path.is_file()]
+          assert paths and all(not path.is_symlink() and path.stat().st_size < 100_000_000 for path in paths)
+          assert sum(path.stat().st_size for path in paths) < 40_000_000, 'Pages bundle exceeds 40 MB'
+          model = root / 'models/luminart_512_fp16.onnx'
+          assert hashlib.sha256(model.read_bytes()).hexdigest() == 'e5635dfdab871d8e8e1d0a08226322418500df72806047665f5247fd054bd341'
+          report = json.loads((root / 'dog/report.json').read_text())
+          assert report['frames'] == 36 and report['source_frame_count'] == 120 and 61 in report['frame_numbers']
+          for frame in report['frame_numbers']:
+              assert all((root / 'dog' / f'{kind}_{frame:04d}.webp').is_file() for kind in ('noisy', 'denoised'))
+          PY
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: pages
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v5
+        id: publish

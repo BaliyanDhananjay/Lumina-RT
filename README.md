@@ -1,5 +1,9 @@
 # LuminaRT
 
+[Browser Studio](https://baliyandhananjay.github.io/Lumina-RT/) | [Open in Google Colab](https://colab.research.google.com/github/BaliyanDhananjay/Lumina-RT/blob/main/notebooks/LuminaRT_Colab.ipynb) | [Local Studio v3.1.0](https://github.com/BaliyanDhananjay/Lumina-RT/tree/v3.1.0)
+
+The [Browser Studio](pages/README.md) opens on Oak Track, a real Cycles render of an animated dog running around a tree. It can denoise 512x512 EXR pass sequences on your device using WebGPU or single-threaded WASM, without uploading the files. Use the Local Studio or Colab for Blender rendering.
+
 **Real-time neural denoising of 1-sample-per-pixel path-traced video, trained without a single clean image.** A recurrent U-Net learns Noise2Noise-style from pairs of independent 1-SPP Blender Cycles renders and reuses its previous output through motion-vector reprojection; on 20 held-out scenes it lifts 1-SPP frames from 10.67 dB to 26.96 dB PSNR (against 512-SPP references) and cuts temporal flicker 16.5x, running as a static FP16 ONNX graph in ONNX Runtime. A single command also denoises your own Blender scene or exported EXR passes ([Use Your Own Blender Scene / EXRs](#use-your-own-blender-scene--exrs)), and a local web page does the same by drag and drop, with a 1-SPP / LuminaRT split-wipe to scrub and play ([Web UI](#web-ui-v31)).
 
 ![LuminaRT camera-cut preview: noisy 1-SPP input on the left, denoised output on the right](docs/demo.gif)
